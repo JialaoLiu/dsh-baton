@@ -16,6 +16,7 @@
   <img src="https://img.shields.io/badge/Node.js-%E4%B8%8D%E7%94%A8%E8%A3%85-5FA04E?logo=nodedotjs&logoColor=white" alt="不用装 Node.js">
   <img src="https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E9%9B%B6-2EA44F" alt="零依赖">
   <a href="LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-DFB317" alt="MIT 许可证"></a>
+  <a href="https://glama.ai/mcp/servers/JialaoLiu/dsh-baton"><img src="https://glama.ai/mcp/servers/JialaoLiu/dsh-baton/badges/score.svg" alt="dsh-baton MCP server on Glama"></a>
 </p>
 
 <p align="center"><a href="#快速上手"><b>快速上手</b></a> &nbsp;·&nbsp; <a href="#看它跑"><b>看它跑</b></a> &nbsp;·&nbsp; <a href="#和其他做法的区别"><b>和其他做法的区别</b></a> &nbsp;·&nbsp; <a href="#token-用量实测"><b>Token 用量</b></a> &nbsp;·&nbsp; <a href="#工作原理"><b>工作原理</b></a> &nbsp;·&nbsp; <a href="#工具"><b>工具</b></a> &nbsp;·&nbsp; <a href="#安全与限制"><b>安全</b></a></p>

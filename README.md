@@ -16,6 +16,7 @@
   <img src="https://img.shields.io/badge/Node.js-not%20needed-5FA04E?logo=nodedotjs&logoColor=white" alt="Node.js not needed">
   <img src="https://img.shields.io/badge/dependencies-zero-2EA44F" alt="zero dependencies">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-DFB317" alt="MIT license"></a>
+  <a href="https://glama.ai/mcp/servers/JialaoLiu/dsh-baton"><img src="https://glama.ai/mcp/servers/JialaoLiu/dsh-baton/badges/score.svg" alt="dsh-baton MCP server on Glama"></a>
 </p>
 
 <p align="center"><a href="#quick-start"><b>Quick start</b></a> &nbsp;·&nbsp; <a href="#see-it-run"><b>See it run</b></a> &nbsp;·&nbsp; <a href="#how-it-compares"><b>How it compares</b></a> &nbsp;·&nbsp; <a href="#token-usage"><b>Token usage</b></a> &nbsp;·&nbsp; <a href="#how-it-works"><b>How it works</b></a> &nbsp;·&nbsp; <a href="#tools"><b>Tools</b></a> &nbsp;·&nbsp; <a href="#security-and-limits"><b>Security</b></a></p>
