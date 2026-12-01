@@ -1,7 +1,7 @@
 <p align="center"><img src="./assets/logo/dsh-baton.svg" width="96" alt="dsh-baton logo"></p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/hero-dark.gif"><img src="./assets/readme/zh/hero.gif" width="100%" alt="dsh-baton：让 Claude Code 或 Codex 把接力棒交给 DeepSeek Harness，界面实时可见，跑完那一刻就交回给你"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/hero-dark.gif"><img src="./assets/readme/zh/hero.gif" width="100%" alt="dsh-baton：让 Claude Code、Codex 或 Antigravity 把接力棒交给 DeepSeek Harness，界面实时可见，跑完那一刻就交回给你"></picture>
 </p>
 
 <p align="center">
@@ -76,7 +76,7 @@ dsh-baton 是一个 MCP 服务器加一个 Harness 小插件。主 Agent 用一�
 
 **验证**：
 
-① **新开对话**：在 Claude Code 或 Codex 里**新开**一个对话，之前开着的对话还看不到 dsh-baton。两边一样。Antigravity 只在启动时加载 MCP，插件启用后要重启它一次。Codex 调用 MCP 工具时会请你批准，批准 `dsh-baton` 的工具即可（无人值守的 `codex exec` 加上 `--approve-for-me`）。
+① **新开对话**：在 Claude Code 或 Codex 里**新开**一个对话，之前开着的对话还看不到 dsh-baton。Antigravity 只在启动时加载 MCP，插件启用后要重启它一次。Codex 调用 MCP 工具时会请你批准，批准 `dsh-baton` 的工具即可（无人值守的 `codex exec` 加上 `--approve-for-me`）。
 
 ② **检查**：让它调用 `dsh_list_workspaces`，会列出你的 Harness 工作区。
 

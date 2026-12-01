@@ -1,7 +1,7 @@
 <p align="center"><img src="./assets/logo/dsh-baton.svg" width="96" alt="dsh-baton logo"></p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/hero-dark.gif"><img src="./assets/readme/en/hero.gif" width="100%" alt="dsh-baton: pass the baton from Claude Code or Codex to DeepSeek Harness, watch it run live, and get it handed back when it's done"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/hero-dark.gif"><img src="./assets/readme/en/hero.gif" width="100%" alt="dsh-baton: pass the baton from Claude Code, Codex or Antigravity to DeepSeek Harness, watch it run live, and get it handed back when it's done"></picture>
 </p>
 
 <p align="center">
@@ -76,7 +76,7 @@ Nothing else to install: no Node.js, no terminal. It is the same on macOS and Wi
 
 **Check that it works:**
 
-① **Open a new chat:** in Claude Code or Codex, start a **new** conversation; one that was already open does not see dsh-baton yet. It is the same in both. Antigravity starts its MCP servers only when it starts: restart it once after the plugin is switched on. Codex asks you to approve MCP tool calls: approve the `dsh-baton` tools (for unattended `codex exec` runs, add `--approve-for-me`).
+① **Open a new chat:** in Claude Code or Codex, start a **new** conversation; one that was already open does not see dsh-baton yet. Antigravity starts its MCP servers only when it starts: restart it once after the plugin is switched on. Codex asks you to approve MCP tool calls: approve the `dsh-baton` tools (for unattended `codex exec` runs, add `--approve-for-me`).
 
 ② **Ask for the workspaces:** ask it to call `dsh_list_workspaces`. It lists your Harness workspaces.
 
