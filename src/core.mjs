@@ -168,11 +168,16 @@ export async function hostAvailable() {
     const pong = await hostCall('ping', {}, { timeoutMs: 2000 })
     hostVersion = pong?.version ?? null
     hostFeatures = Array.isArray(pong?.features) ? pong.features : []
+    hostRefused = null
     return true
-  } catch {
+  } catch (e) {
+    hostRefused = ['EPERM', 'EACCES'].includes(e?.code) ? e : null
     return false
   }
 }
+// The pipe is there but this process may not open it (a sandboxed terminal: Antigravity on
+// Windows). Not a closed Harness, so no headless fallback; callers see the code.
+let hostRefused = null
 
 export const hostVersionSeen = () => hostVersion
 
@@ -541,6 +546,7 @@ async function useHost() {
   const mode = setting('BACKEND') || 'auto'
   if (mode === 'headless') return false
   const up = await hostAvailable()
+  if (!up && hostRefused) throw hostRefused
   if (!up && mode === 'host') throw new Error(`dsh-baton-host is not reachable at ${hostSocket()}. Is DeepSeek Harness running with the dsh-baton-host plugin enabled?`)
   return up
 }

@@ -68,6 +68,28 @@ test('Codex waits up to its dsh-baton tool_timeout_sec less 60 s; 270 s without 
   }
 })
 
+// Antigravity ends an MCP call after 3 minutes (issues #2, #3): one dsh_wait lasts 170 s, also
+// when DSH_BATON_WAIT_S asks for more, and its description tells the model not to poll.
+test('Antigravity waits 170 s a call, never past its 3-minute limit', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-ag-'))
+  const describe = async (env) => {
+    const s = start({ CODEX_HOME: home, DSH_BATON_SOCKET: path.join(home, 'none.sock'), ...env }, 'antigravity-client')
+    s.send({ id: 2, method: 'tools/list' })
+    const r = await s.reply(2)
+    await s.stop()
+    return r.result.tools.find((t) => t.name === 'dsh_wait').description
+  }
+  try {
+    const d = await describe({})
+    assert.match(d, /waits up to 170 s/)
+    assert.match(d, /do not check how the run is going/)
+    assert.match(await describe({ DSH_BATON_WAIT_S: '600' }), /waits up to 170 s/)
+    assert.match(await describe({ DSH_BATON_WAIT_S: '30' }), /waits up to 30 s/)
+  } finally {
+    rm(home)
+  }
+})
+
 test('a cancelled dsh_wait stops asking the plugin and sends no reply; other calls still answer', async () => {
   const { socketEndpoint } = await import('../host/lib/socket.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-lw-'))
@@ -408,3 +430,61 @@ test('wait_command while Harness stays closed says so and to run the same comman
   }
 })
 
+
+test('wait_command that may not open the socket (EACCES) waits on the run record instead', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-lw-'))
+  const locked = path.join(dir, 'locked')
+  fs.mkdirSync(locked)
+  fs.mkdirSync(path.join(dir, 'host-runs'))
+  const rec = (state, extra = {}) => fs.writeFileSync(path.join(dir, 'host-runs', 'hrun-f.json'), JSON.stringify({ id: 'hrun-f', sessionId: 'ses-f', state, ...extra }))
+  rec('running')
+  fs.chmodSync(locked, 0o000)
+  try {
+    const cli = path.join(path.dirname(SERVER), 'cli.mjs')
+    const run = () => new Promise((resolve) => {
+      const child = spawn(process.execPath, [cli, 'wait', 'hrun-f', '--timeout', '20'], { env: { ...baseEnv, DSH_BATON_HOME: dir, DSH_BATON_SOCKET: path.join(locked, 'host.sock'), DSH_BATON_BACKEND: 'host' } })
+      let s = ''
+      child.stdout.on('data', (d) => { s += d })
+      child.on('close', (code) => resolve({ out: s, code }))
+    })
+    const done = run()
+    setTimeout(() => rec('completed', { finalText: 'all done' }), 2500)
+    const { out, code } = await done
+    const st = JSON.parse(out)
+    assert.equal(code, 0)
+    assert.equal(st.state, 'completed')
+    assert.equal(st.final_text, 'all done')
+    assert.equal(st.timed_out, false)
+    assert.match(st.hint, /Call dsh_wait with this run_id once/)
+    rec('waiting')
+    const asked = await run()
+    assert.equal(asked.code, 0)
+    assert.match(JSON.parse(asked.out).hint, /stopped to ask a person/)
+  } finally {
+    fs.chmodSync(locked, 0o700)
+    rm(dir)
+  }
+})
+
+test('follow_command that may not open the socket (EACCES) says to follow with dsh_wait', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-lw-'))
+  const locked = path.join(dir, 'locked')
+  fs.mkdirSync(locked)
+  fs.chmodSync(locked, 0o000)
+  try {
+    const cli = path.join(path.dirname(SERVER), 'cli.mjs')
+    const { out, code } = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [cli, 'follow', 'ses-g', '--cursor', 'c7', '--timeout', '10'], { env: { ...baseEnv, DSH_BATON_HOME: dir, DSH_BATON_SOCKET: path.join(locked, 'host.sock'), DSH_BATON_BACKEND: 'host' } })
+      let s = ''
+      child.stdout.on('data', (d) => { s += d })
+      child.on('close', (code) => resolve({ out: s, code }))
+    })
+    const st = JSON.parse(out)
+    assert.equal(code, 1)
+    assert.equal(st.state, 'unreachable')
+    assert.match(st.hint, /Call dsh_wait with session_id ses-g and cursor c7/)
+  } finally {
+    fs.chmodSync(locked, 0o700)
+    rm(dir)
+  }
+})

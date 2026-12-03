@@ -19,20 +19,28 @@ const int = (description, d) => ({ type: 'integer', description, default: d })
 // How long one dsh_wait call waits, chosen by the server so it always ends before the
 // client gives up on the tool call: Codex stops a call after its tool_timeout_sec for
 // dsh-baton (an hour as dsh-baton registers it; 300 s when unset), so it gets that less
-// 60 s, or 270 s; other clients get 50 s (Claude Code waits with wait_command instead).
+// 60 s, or 270 s. Antigravity ends an MCP call after 3 minutes, progress notifications or not
+// (measured with agy 1.5.20 and Gemini 4 Hydrogen on 2026-12-04: 150 s returned, 900 s and
+// 3600 s calls failed with "timed out after 3m0s"; the same limit is built into the
+// Antigravity 2.36 app), so it gets 170 s: at 50 s a half-hour run cost Windows Antigravity
+// users 40+ model turns (issues #2, #3). Other clients get 50 s (Claude Code waits with
+// wait_command instead).
 // DSH_BATON_WAIT_S overrides it. A timeout_s from the model is ignored, so a model cannot
 // pick a short wait and poll.
 const MAX_WAIT_S = 24 * 3600
 const envWait = Math.floor(Number(core.setting('WAIT_S')))
 const isCodex = () => core.senderOf(clientName) === 'codex'
+const isAntigravity = () => core.senderOf(clientName) === 'antigravity'
+const AG_WAIT_S = 170
 // Clients that list the six rarely used tools: Claude Code loads tools on demand and
 // Antigravity keeps one file per tool, so a model searching its tools finds them. Others
 // (Codex, with its catalog limit, and any client not known) reach them through dsh_call.
 const listsHidden = () => ['claude', 'antigravity'].includes(core.senderOf(clientName))
 // Whether the client may wait with a background command that wakes it when it exits. Not
-// Codex (no wake-on-exit), and not Antigravity on Windows: its terminal is sandboxed there and
-// may not open Harness's named pipe (EPERM), while this server, started outside it, can.
-const backgroundWaits = () => !isCodex() && !(process.platform === 'win32' && core.senderOf(clientName) === 'antigravity')
+// Codex (no wake-on-exit). Antigravity on Windows does too: its sandboxed terminal may not open
+// Harness's named pipe (EPERM), but it can read the run records, and wait_command falls back
+// to them (checked on Windows with Antigravity 2.37 and Gemini 4 Hydrogen, 2026-12-04).
+const backgroundWaits = () => !isCodex()
 // Claude Code itself (not the Claude desktop chat, claude-ai, which has no shell).
 const isClaudeCode = () => /^claude-code/i.test(String(clientName ?? ''))
 let codexTimeout = { mtime: null, value: null }
@@ -70,6 +78,8 @@ const codexStartedAt = () => codexStarted
 // was loaded, so one open since before the value was written keeps 270 s (see
 // noteCodexToolTimeout). Without meta (a tool description), the length a new conversation gets.
 const waitSeconds = (meta) => {
+  // Antigravity: never past its 3-minute limit, even when DSH_BATON_WAIT_S asks for more.
+  if (isAntigravity()) return envWait >= 1 ? Math.min(envWait, AG_WAIT_S) : AG_WAIT_S
   if (envWait >= 1) return Math.min(envWait, MAX_WAIT_S)
   if (!isCodex()) return 50
   return codexWaitSeconds(codexToolTimeout(), meta === undefined ? undefined : codexConfigReadAt(threadOf(meta), codexStartedAt()))
@@ -389,10 +399,6 @@ const TOOLS = [
       if (isCodex()) {
         return { ...st, hint: `Run started. Call dsh_wait with this run_id; it returns when the run ends or stops to ask the user something. ${PARALLEL_HINT} ${GOAL_WAIT_HINT('until turn and every_minutes')} ${NO_POLL} ${codeModeYield()}` }
       }
-      // Antigravity on Windows: its terminal may not open Harness's pipe, so it waits with dsh_wait.
-      if (client === 'antigravity' && !backgroundWaits()) {
-        return { ...st, hint: `Run started. Call dsh_wait with this run_id; it returns when the run ends or stops to ask the user something (a wait command in Antigravity's terminal cannot reach Harness on Windows). ${PARALLEL_HINT} ${GOAL_WAIT_HINT('until turn and every_minutes')} ${NO_POLL}` }
-      }
       // Antigravity runs a terminal command in the background and wakes the model when it
       // exits, but left to judge that, some models (Sonnet 5.5, Gemini 3.8 Flash) waited with
       // dsh_wait inside the turn instead: so it is told plainly.
@@ -433,7 +439,7 @@ const TOOLS = [
   {
     name: 'dsh_wait',
     annotations: annotations('Wait for run'),
-    description: () => `Wait for a run sent with dsh_send to end and return its state and final reply.${backgroundWaits() ? ' Prefer the background wait_command from dsh_send if your client wakes you when a background command exits: it costs no turns. For a run a background wait_command already waits for, dsh_wait returns at once without waiting: do not call it for that run.' : ''} It also returns at once when the run stops to ask a person: needs_input answer (reply with dsh_answer) or harness-ui (an approval in the Harness window). Each call waits up to ${waitSeconds()} s${isCodex() && waitSeconds() > 270 ? ' (270 s in a conversation that was already open when dsh-baton set Codex\'s tool timeout)' : ''}; if it returns timed_out: true, call dsh_wait again with the same run_id, without a progress note. Parallel runs: all ids in run_ids, never one by one; returns once any ends or asks (ended; the rest in still_running); then wait again with the rest plus your fixes. A run in a session with a Harness goal is followed on until the goal stops, with every round since the run began. With session_id instead of run_id it follows that session's Harness goal (see until) without sending anything; it also returns when Harness needs a person or will not go on by itself. Pass back the cursor each result gives.${isCodex() ? ` ${NO_POLL} ${codeModeYield()}` : ''}`,
+    description: () => `Wait for a run sent with dsh_send to end and return its state and final reply.${backgroundWaits() ? ' Prefer the background wait_command from dsh_send if your client wakes you when a background command exits: it costs no turns. For a run a background wait_command already waits for, dsh_wait returns at once without waiting: do not call it for that run.' : ''} It also returns at once when the run stops to ask a person: needs_input answer (reply with dsh_answer) or harness-ui (an approval in the Harness window). Each call waits up to ${waitSeconds()} s${isCodex() && waitSeconds() > 270 ? ' (270 s in a conversation that was already open when dsh-baton set Codex\'s tool timeout)' : ''}; if it returns timed_out: true, call dsh_wait again with the same run_id, without a progress note. Parallel runs: all ids in run_ids, never one by one; returns once any ends or asks (ended; the rest in still_running); then wait again with the rest plus your fixes. A run in a session with a Harness goal is followed on until the goal stops, with every round since the run began. With session_id instead of run_id it follows that session's Harness goal (see until) without sending anything; it also returns when Harness needs a person or will not go on by itself. Pass back the cursor each result gives.${isCodex() ? ` ${NO_POLL} ${codeModeYield()}` : isAntigravity() ? ` ${NO_POLL}` : ''}`,
     inputSchema: {
       type: 'object', properties: {
         run_id: str('Run id from dsh_send'),

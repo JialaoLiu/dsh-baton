@@ -183,7 +183,7 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/flow-dark.gif"><img src="./assets/readme/zh/flow.gif" width="100%" alt="典型流程：新建工作区、派发任务、不轮询地等待（Claude Code 结束时被唤醒一次，Codex 一次 dsh_wait 最多等 59 分钟）、在同一个对话里续接追问"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/flow-dark.gif"><img src="./assets/readme/zh/flow.gif" width="100%" alt="典型流程：新建工作区、派发任务、不轮询地等待（Claude Code 结束时被唤醒一次，Codex 每小时一次 dsh_wait，任务多长都行）、在同一个对话里续接追问"></picture>
 </p>
 
 <p align="center">
@@ -210,7 +210,8 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 <summary>等待的细节：各客户端、多个任务、目标会话、中途改需求</summary>
 
 - **Claude Code** 在后台等待任务（`dsh_send` 返回的 `wait_command`），任务结束时只被唤醒一次。
-- **Codex** 在 `dsh_wait` 里等待。插件把 Codex 对 dsh-baton 的工具超时设为一小时（`tool_timeout_sec = 3600`），所以一次调用最多能等 59 分钟：一小时以内跑完的任务，不管跑多久，等待只花一次模型请求，结果作为普通的工具结果回到对话里。超过 59 分钟会返回 `timed_out`，只带状态，Codex 直接再调用一次，不会去总结进度。等待中按停止会立刻停下。Codex 不会收到 `wait_command`：它的终端无法在命令结束时唤醒它，只能轮询。没有这项设置的对话每次最多等 270 秒。实测（Codex 桌面端）：28 分钟的任务只调了 1 次 `dsh_wait`；62 分钟的任务调了 2 次，第一次等满 59 分钟返回 `timed_out`，接着再等 3 分钟拿到结果；期间没有调用 `dsh_status`。
+- **Antigravity** 在 macOS 和 Windows 上都这样等：在后台运行 `wait_command`，结束这一轮，任务结束时被唤醒。如果它的沙箱终端打不开 Harness 的管道，这个命令会改读 `~/.dsh-baton/host-runs` 里的运行记录文件。Antigravity 的 MCP 工具调用超过 3 分钟就会被掐断，所以在它里面 `dsh_wait` 每次最多等 170 秒。
+- **Codex** 在 `dsh_wait` 里等待。插件把 Codex 对 dsh-baton 的工具超时设为一小时（`tool_timeout_sec = 3600`），所以任务多长都能等，每小时只调一次：一小时以内跑完的任务，等待只花一次模型请求，结果作为普通的工具结果回到对话里。超过 59 分钟会返回 `timed_out`，只带状态，Codex 直接再调用一次，不会去总结进度。等待中按停止会立刻停下。Codex 不会收到 `wait_command`：它的终端无法在命令结束时唤醒它，只能轮询。没有这项设置的对话每次最多等 270 秒。实测（Codex 桌面端）：28 分钟的任务只调了 1 次 `dsh_wait`；62 分钟的任务调了 2 次，第一次等满 59 分钟返回 `timed_out`，接着再等 3 分钟拿到结果；期间没有调用 `dsh_status`。
 - **同时等多个任务**。一个任务拆给几个会话做时（比如接口文档、前端、后端，各在自己的 worktree 里），客户端先全部发出去，再一起等：Claude Code 给每个任务在后台各开一个 `wait_command`，Codex 调一次带 `run_ids` 的 `dsh_wait`。只要其中任何一个做完或停下来问人，这次调用就立刻返回，带上所有已经做完的（`ended`）和还在跑的（`still_running`）；客户端检查这些结果、马上发返修，再带着剩下的和返修的一起接着等。实测一个分三部分的任务：一次只等一个时，最先做完的后端晚了 2 分 53 秒才被看到；用 `run_ids` 一起等时，每个结果都在做完 1 秒内拿到。
 - **带 Harness 目标的会话**。有了目标（以 `/goal` 开头的消息会设置目标），Harness 在一个回合结束后会自己开始下一轮。通过 `dsh_send` 发 `/goal 目标内容`，会用 Harness 自己的目标服务设置目标，和在 Harness 里直接输入一样，目标内容作为这次任务的消息发过去；`/goal edit 新内容` 改掉现有目标的内容。`/goal pause`、`resume`、`clear` 只能在 Harness 窗口里用，通过 dsh-baton 发会被拒绝；会话里已有未完成的目标时再发新的 `/goal` 也会被拒绝。发给这种会话的任务会一直等到目标停下，而不只是第一轮，所以一句“交给 Harness”就能拿回做完的结果；没有目标的会话照旧等待。用户要求汇报进度时（“每 10 分钟汇报一次”），客户端传 `until` 为 `turn`：距上次报告满 10 分钟（`every_minutes`）后的第一个回合结束时报告，带上这期间的每一轮。想不发消息只跟进某个会话，客户端用 `session_id` 调 `dsh_wait`（Claude Code 则在后台运行 `follow_command`）。每份报告带着自上次报告以来的每一轮（最新一轮的结尾回复（最多 1500 字），之前每一轮一行摘要和用过的工具；任何一轮的全文可以用 `dsh_read_session` 看）、文件夹里自上次报告以来改动的文件（第一份从任务开始算起）、目标状态（阶段、已开始的轮数和上限、Harness 会不会自己接着做），以及下次调用要传回的 `cursor`，所以两种方式之间切换既不会重复也不会漏掉哪一轮。两种方式在这些情况下都会立刻返回：Harness 提问（用 `dsh_answer` 加 `session_id` 回答）或等待审批；目标完成、暂停、受阻或被清除；Harness 不会自己接着做（比如 Harness 重启后，要等你按“继续”）。在 Codex 里，一次调用最多跟进 15 分钟，然后 Codex 再接着调用，所以你打的新消息最晚 15 分钟内就能被看到；这种中途返回只带目标状态和还有几轮没报告，不带各轮全文。
 - **等待中想改需求**。Codex：在输入框里用**引导**发出新要求，Codex 会立刻停止等待，用 `dsh_send`（`mode` 为 `steer`）把它插进同一个 Harness 对话，改等新的任务，Harness 在同一轮里把新要求一起做完；用**排队**发的话，要等这次任务做完才会被看到。也可以先按停止再发。Claude Code：随时发就行，它在后台等待，马上就能把新要求插队转给 Harness。插队的任务和原任务同时结束，共用一份结果；排队的任务单独返回。同一个文件夹里同时跑多个任务时，结果里会标出其他任务，不会删掉别人的文件。
@@ -253,7 +254,7 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 | `dsh_read_session` | 读某个对话最近的消息和回复（含用到的工具名）；已归档的对话会带 `archived: true` |
 | `dsh_send` | 发消息。带 `session_id` 续接那个对话。不带时，如果当前对话在这个文件夹里已经有一个空闲的对话，就续接它，Harness 保留之前的上下文（结果里的 `continued_session` 会说明；`new_session` 为 `true` 时新开一个）；正忙的对话不会被续接，所以并行发出的几部分仍各开一个对话。其余情况新开对话，建在 `cwd` 或 `workspace_id` 指定的位置，都不带时建在当前对话所在的文件夹（`cwd` 还不是工作区时会先登记；指定的 `cwd` 在当前对话文件夹之外也可以，结果里的 `folder_note` 会提醒）。`cwd` 在当前对话文件夹里面时，不再单独建工作区，而是进当前对话文件夹的工作区：对话开在那个文件夹，消息里写明要在哪个子文件夹工作（`work_folder`），`checks` 也在子文件夹里跑。客户端给每个对话单独建的文件夹各自共用一个工作区：Codex 没选项目的对话（Codex chats）、Claude 的 scratch 文件夹（Claude scratch）、Codex 的 worktree（Codex worktrees）、同一项目的 Claude worktree（Claude worktrees）。本来就是工作区的文件夹，或者 Git worktree，仍用它自己的工作区。`checks`：运行结束后 dsh-baton 自己跑的测试命令（见[转交之后怎么验收](#转交之后怎么验收)）。立即返回 `run_id`。Harness 里这条消息会标注「由 Claude / ChatGPT 从另一个聊天发送」。已归档的对话会被拒绝：先在 Harness 里取消归档，或新开对话。对话正忙时，`mode` 为 `followup` 会排在当前回合之后，`steer` 会插进正在跑的回合；不传时跟随 Harness 自己的设置（设置 → 繁忙时的发送行为：排队发送或插话发送），读不到设置时按 `followup`。返回里的 `mode_source` 说明用的是哪种。`model` 只在用户点名模型时传（如“DeepSeek-V4 Pro”“v4-pro”；`reasoning_effort` 同理）：按 Harness 自己的模型列表匹配，不分大小写，忽略空格、连字符和开头的 DeepSeek，所以 Harness 以后上线的模型（如 V4.1 Pro）一出现在列表里就能用；匹配不到或匹配到多个时，发送直接失败、什么都不创建，并列出可用模型（用 `provider/model` 指定其一）。模型在消息发出前设到该对话上，Harness 的默认模型会恢复原样（Harness 会把对话里选的模型同时存成默认）。不传时，续接的对话沿用它自己的模型，新对话用插件页的转交默认模型，没设就用 Harness 默认模型。返回值的 `model` 和 `model_source`（`requested`、`handover_default`、`default` 或 `session`）写明用的是哪个；转交默认模型用不上，或 Harness 的默认模型和上一次新开转交时不一样时，`model_note` 会说明。`team`（需要 Harness 0.2.2-rc.2 及以上）：`true` 在消息发出前为该对话打开智能体团队协作，`false` 关闭；Harness 版本太旧或传的是子智能体的对话时，直接拒绝、什么都不发 |
 | `dsh_status` | 查看运行进度：状态、最近的文字和工具调用、最终回复；回合结束但子智能体/后台任务还在跑时给出 `waiting_on`（子智能体会一直等到结束；后台任务和提醒在回合结束后最多再等 5 分钟，之后运行算完成，并用 `left_running` 列出还在跑的任务）；中途有人在 Harness 界面里发消息时给出 `human_interjections`；被 Harness 重启打断的任务状态为 `interrupted`；以及这次运行发送时用的 `model`。用 `session_id` 代替 `run_id` 时：会话正在做什么、它的 Harness 目标，以及上一回合的回复 |
-| `dsh_wait` | 等运行结束；发消息时带了 `checks` 的，结束后会附上 `evidence`（改了哪些文件、测试结果）（或者等到它停下来问人，见 `dsh_answer`）：Codex 每次最多等 3540 秒（它对 dsh-baton 的工具超时减 60 秒；没设时 270 秒），其他客户端 50 秒。没做完会带 `timed_out`，只返回状态，再调用一次即可。能在后台等待的客户端改用 `dsh_send` 返回的 `wait_command`；某个任务已经有后台 `wait_command` 在等时，`dsh_wait` 会立即返回（`waiting_in_background`），不再重复等待。`dsh_status` 只用来看一眼，不用来等待。发到带 Harness 目标的会话的任务会一直等到目标停下（要汇报进度时用 `until` 为 `turn` 和 `every_minutes`）。用 `session_id` 代替 `run_id` 时，不发任何消息，跟进这个会话的 Harness 目标（`until`、`cursor`、`every_minutes`；见“各客户端怎么等待”）。用 `run_ids` 时同时等多个任务，任何一个做完或提问就返回（`ended`、`still_running`） |
+| `dsh_wait` | 等运行结束；发消息时带了 `checks` 的，结束后会附上 `evidence`（改了哪些文件、测试结果）（或者等到它停下来问人，见 `dsh_answer`）：Codex 每次最多等 3540 秒（它对 dsh-baton 的工具超时减 60 秒；没设时 270 秒），Antigravity 170 秒（它的工具调用超过 3 分钟就会被掐断），其他客户端 50 秒。没做完会带 `timed_out`，只返回状态，再调用一次即可。能在后台等待的客户端改用 `dsh_send` 返回的 `wait_command`；某个任务已经有后台 `wait_command` 在等时，`dsh_wait` 会立即返回（`waiting_in_background`），不再重复等待。`dsh_status` 只用来看一眼，不用来等待。发到带 Harness 目标的会话的任务会一直等到目标停下（要汇报进度时用 `until` 为 `turn` 和 `every_minutes`）。用 `session_id` 代替 `run_id` 时，不发任何消息，跟进这个会话的 Harness 目标（`until`、`cursor`、`every_minutes`；见“各客户端怎么等待”）。用 `run_ids` 时同时等多个任务，任何一个做完或提问就返回（`ended`、`still_running`） |
 | `dsh_answer` | 把你对运行中途提问的回答发回去（Harness 的 ask_user_question）：每道题可以填选项编号或选项文字、自由填写，或者跳过；单选题填了文字就以文字为准。运行一提问，`dsh_wait` 和 `wait_command` 就立刻返回，带上题目（`needs_input`、`question`；Harness 模型推荐的选项在 `harness_suggested`），由主 Agent 问你并把你的回答发回去。你也可以直接在 Harness 窗口里回答，谁先答就算谁的 |
 | `dsh_session_activity` | Codex 里经 `dsh_call` 调用。对话此刻在做什么：正在跑的回合、子智能体（任意层级）、后台任务；已归档的对话会带 `archived: true` |
 | `dsh_update_queued` | Codex 里经 `dsh_call` 调用。按 `run_id` 修改还在忙碌对话队列里等待的消息：`edit` 改文字，`remove` 撤回，`steer` 立刻插进正在跑的回合。消息一旦进入对话就改不了了 |
@@ -336,7 +337,7 @@ Harness 插件连不上时：
 
 **Codex 里 dsh-baton 的 cwd**。除非那张表里设了 `cwd`，Codex 会在对话所在的文件夹里启动 MCP 服务器；那个文件夹不在了（比如项目在没接上的移动硬盘上），服务器就启动不了，这个对话里也就没有 `dsh_*` 工具。插件会在 `[mcp_servers.dsh-baton]` 里写入 `cwd`（你的主文件夹），已有的表没有这一项时也会补上；你自己设过的 `cwd` 会保留。
 
-**更新不用重启**。新版本装进 `~/.dsh-baton/app` 后（插件更新、`setup` 或手动复制），或者同一版本但文件有改动时，Claude Code、Codex 和 Antigravity 里已经开着的对话，下一次调用 `dsh_*` 工具时就会用上：服务器每次调用前检查这个文件夹，启动新版本，并在这次调用的结果里提示一次已经更新。正在进行的 `dsh_wait` 会先在旧版本里跑完。新版本启动失败时，旧版本继续工作，结果里会说明原因。新版本新增的工具，Claude Code 里马上就能用（服务器会通知客户端工具列表变了）；Codex 一直用对话开始时的工具列表，新工具要到下一个新对话才会显示；不过旧对话里也能通过 `dsh_call` 马上用上新功能（更新提示里会写明），已有的工具也会立刻用上新代码。
+**更新不用重启**。新版本装进 `~/.dsh-baton/app` 后（插件更新、`setup`，或手动复制并重写了 `package.json`），或者同一版本但文件有改动、`package.json` 也重新写过时，Claude Code、Codex 和 Antigravity 里已经开着的对话，下一次调用 `dsh_*` 工具时就会用上：服务器每次调用前检查这个文件夹，启动新版本，并在这次调用的结果里提示一次已经更新。正在进行的 `dsh_wait` 会先在旧版本里跑完。新版本启动失败时，旧版本继续工作，结果里会说明原因。新版本新增的工具，Claude Code 里马上就能用（服务器会通知客户端工具列表变了）；Codex 一直用对话开始时的工具列表，新工具要到下一个新对话才会显示；不过旧对话里也能通过 `dsh_call` 马上用上新功能（更新提示里会写明），已有的工具也会立刻用上新代码。
 
 **`npx -y dsh-baton-mcp setup`** 在终端里做同样的注册：用于插件没能注册的情况，或者从 MCP 目录过来的用户。插件已经注册过时它什么都不改；插件没装的话，它会提示去添加。
 
@@ -383,7 +384,7 @@ codex mcp add dsh-baton -- "$(command -v node)" "$PWD/dsh-baton/src/server.mjs"
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/limits-dark.svg"><img src="./assets/readme/zh/limits.svg" width="100%" alt="使用须知：任务进行中在界面里发的话会作为人工插话记到任务上；任务记录在 Harness 重启后还在，被打断的标为 interrupted；Claude Code 只在运行结束时被唤醒一次，Codex 一次调用最多等 59 分钟"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/limits-dark.svg"><img src="./assets/readme/zh/limits.svg" width="100%" alt="使用须知：任务进行中在界面里发的话会作为人工插话记到任务上；任务记录在 Harness 重启后还在，被打断的标为 interrupted；Claude Code 只在运行结束时被唤醒一次，Codex 每小时一次调用，任务多长都行"></picture>
 </p>
 
 任何能以你的身份运行程序的进程都能通过这个套接字驱动 Harness，这和直接运行 `dsh` 的权限一样。本项目依赖 Harness 的内部服务接口（目前支持 0.2.1 和 0.2.2），Harness 大版本更新后可能需要跟进。

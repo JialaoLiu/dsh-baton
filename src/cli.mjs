@@ -1,11 +1,37 @@
 #!/usr/bin/env node
 // Command-line entry. `wait` is meant for an orchestrator that runs it as a
 // background shell command and is woken up when the command exits.
+import fs from 'node:fs'
 import path from 'node:path'
 import * as core from './core.mjs'
 import { setup, stableNodePath } from './setup.mjs'
 import { runHook, parseHookInput } from './codex-hook.mjs'
 import { markWaiting } from './waiters.mjs'
+import { batonHome } from '../host/lib/socket.js'
+
+// Wait for a run by reading its record file (<baton home>/host-runs/<run_id>.json, written by
+// the plugin within a second of each change) when this process may not talk to Harness.
+// It ends when the run ends or stops for a person; dsh_wait then gives the full result at once.
+async function waitOnRunFile(runId, total_s) {
+  const file = path.join(batonHome(), 'host-runs', `${runId}.json`)
+  const end = Date.now() + total_s * 1000
+  let rec = null
+  while (Date.now() < end) {
+    try { rec = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { /* not written yet, or mid-write */ }
+    if (rec && !['queued', 'running'].includes(rec.state)) break
+    await new Promise((r) => setTimeout(r, 2000))
+  }
+  if (!rec) return { run_id: runId, state: 'unknown', hint: `No record for ${runId} in ${path.dirname(file)}. Call dsh_wait with this run_id.` }
+  const ended = !['queued', 'running'].includes(rec.state)
+  return {
+    run_id: runId, state: rec.state, session_id: rec.sessionId, timed_out: !ended,
+    ...(rec.finalText ? { final_text: rec.finalText } : {}),
+    ...(rec.error ? { error: rec.error } : {}),
+    hint: !ended ? 'Still running. Run this same wait command again in the background.'
+      : rec.state === 'waiting' ? 'The run stopped to ask a person. Call dsh_wait with this run_id: it returns the question at once.'
+      : 'The run has ended. Call dsh_wait with this run_id once: it returns at once with the full result (evidence, checks).',
+  }
+}
 
 const USAGE = `Usage: dsh-baton <command> [args]
 
@@ -93,7 +119,19 @@ async function main() {
       markWaiting(rest[0])
       const total_s = Number(flags.timeout) || 24 * 3600
       const waitStarted = Date.now()
-      const st = await core.api.wait({ run_id: rest[0], timeout_s: total_s })
+      let st
+      try {
+        st = await core.api.wait({ run_id: rest[0], timeout_s: total_s })
+      } catch (e) {
+        // A sandboxed terminal (Antigravity on Windows) may not open Harness's pipe: wait on the
+        // run's record file instead, which the plugin keeps up to date.
+        if (!['EPERM', 'EACCES'].includes(e?.code)) throw e
+        const r = await waitOnRunFile(rest[0], total_s)
+        print(r)
+        // 0 when a person is needed too, as on the pipe path (a non-zero exit shows as a failure).
+        process.exitCode = ['completed', 'waiting'].includes(r.state) ? 0 : 1
+        return
+      }
       const stop = core.stopHint(st)
       // A Harness goal goes on after the run's own round: so does this wait, until the goal
       // stops (or the next report, with --until turn), with every round since the run began.
@@ -139,7 +177,17 @@ async function main() {
       // Until the next report: waits in one call (no hour limit here), so a background
       // command wakes its client exactly then. --timeout makes it come back sooner.
       const every_s = everySeconds(flags.every)
-      const st = core.followResult(await core.followThrough({ session_id: rest[0], until: flags.until ?? 'goal', cursor: flags.cursor, every_s }, { total_s: Number(flags.timeout) || 24 * 3600 }))
+      let st
+      try {
+        st = core.followResult(await core.followThrough({ session_id: rest[0], until: flags.until ?? 'goal', cursor: flags.cursor, every_s }, { total_s: Number(flags.timeout) || 24 * 3600 }))
+      } catch (e) {
+        // A sandboxed terminal (Antigravity on Windows) may not open Harness's pipe, and the run
+        // records do not carry a goal's rounds: dsh_wait, run by the MCP server outside it, can.
+        if (!['EPERM', 'EACCES'].includes(e?.code)) throw e
+        print({ session_id: rest[0], state: 'unreachable', hint: `This terminal may not open Harness's pipe (${e.code}), so it cannot follow the goal. Call dsh_wait with session_id ${rest[0]}${flags.cursor ? ` and cursor ${flags.cursor}` : ''} instead, and again while it returns timed_out.` })
+        process.exitCode = 1
+        return
+      }
       const again = st.cursor && ['report', 'following', 'needs_input'].includes(st.state)
         ? self(`follow ${rest[0]} --until ${st.until} --cursor ${st.cursor}${st.until === 'turn' ? ` --every ${every_s}s` : ''}`)
         : undefined
