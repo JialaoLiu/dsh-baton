@@ -283,6 +283,7 @@ dsh-baton sessions --cwd ~/code/new-app
 dsh-baton send --cwd ~/code/new-app "Scaffold the project"
 dsh-baton send --session session-xxxx "Next: add tests"
 dsh-baton send --session session-xxxx --mode steer "Interjection: don't change the API"
+dsh-baton ask --cwd ~/code/new-app "What does this project do?"   # send and wait in one; prints the reply
 dsh-baton wait hrun-xxxx              # blocks, prints the final reply; exit 0 on success
 dsh-baton status hrun-xxxx
 dsh-baton follow session-xxxx --until turn --every 10m   # a session's Harness goal: blocks until the next report
@@ -293,6 +294,15 @@ dsh-baton rename-workspace ~/code/new-app "New name"
 ```
 
 (From source, use `node src/cli.mjs …`.)
+
+</details>
+
+<details>
+<summary>ChatGPT Dot</summary>
+
+Dot runs in OpenAI's cloud, so it does not load the MCP servers on your computer. Once your computer is connected to it, it can run commands there, and that is enough: `ask` hands the task to Harness and prints the reply in one command, and Harness marks the message as sent by ChatGPT, as it does for Codex. With no folder given, Dot's conversations go to a fixed workspace, `~/ChatGPT_Dot` (ChatGPT Dot in the sidebar). Tell Dot once:
+
+> When I ask you to use DSH or dsh-baton, run `npx -y dsh-baton ask --from dot "<task>"` on my computer and tell me the reply. To go on in the same Harness conversation, run the command in the output's hint. Don't operate the screen for this.
 
 </details>
 

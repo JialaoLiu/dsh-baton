@@ -3,6 +3,7 @@
 // background shell command and is woken up when the command exits.
 import fs from 'node:fs'
 import path from 'node:path'
+import os from 'node:os'
 import * as core from './core.mjs'
 import { setup, stableNodePath } from './setup.mjs'
 import { runHook, parseHookInput } from './codex-hook.mjs'
@@ -42,7 +43,11 @@ const USAGE = `Usage: dsh-baton <command> [args]
   new-workspace <dir> [--title <t>]                       register (and create) a folder as a workspace
   sessions [--cwd <dir>] [--query <text>] [--limit <n>]   list saved sessions
   read <session_id> [--last <n>]                          show recent messages
-  send [--session <id> | --cwd <dir> | --workspace <id>] [--mode followup|steer] <message...>  start a run (message may be "-" for stdin)
+  send [--session <id> | --cwd <dir> | --workspace <id>] [--mode followup|steer] [--from <name>] <message...>
+                                                          start a run (message may be "-" for stdin)
+  ask [--session <id> | --cwd <dir> | --workspace <id>] [--from <name>] [--timeout <seconds>] <message...>
+                                                          send and wait in one command: print Harness's reply
+                                                          (--from dot with no folder: the ~/ChatGPT_Dot workspace)
   status <run_id> | <session_id>                          show a run's progress, or a session's (with its goal)
   wait <run_id> [--timeout <seconds>] [--until goal|turn] [--every 10m] [--cursor <c>]
                                                           block until the run ends (or asks a person), print it; in a
@@ -85,6 +90,98 @@ async function readStdin() {
   return buf[0] === 0xff && buf[1] === 0xfe ? buf.subarray(2).toString('utf16le') : buf.toString()
 }
 
+// The send arguments of send and ask. --from names the sender shown on the message in Harness
+// ("Sent by Dot from another chat"), as an MCP client's name does; else DSH_BATON_SENDER.
+function sendArgs(message, flags) {
+  const sender = core.senderOf(flags.from ?? core.setting('SENDER'))
+  return { message, sender, session_id: flags.session, cwd: flags.cwd, workspace_id: flags.workspace, ...(flags.mode ? { mode: flags.mode } : {}) }
+}
+
+// The fixed workspace of a sender that runs ask without a folder.
+const HOMES = { dot: { dir: 'ChatGPT_Dot', title: 'ChatGPT Dot' } }
+
+// ask's output: the client that runs it has this command line, not the dsh_* tools, so its
+// hint says what to run next here (with the same --from, so the next message is labelled too).
+function cliHints(v, sender) {
+  const { hint: _mcpHint, ...out } = v
+  const sid = out.session_id
+  let hint
+  if (out.state === 'unreachable' || out.harness_down) hint = `Harness did not answer (is it open?). When it is, run: ${self(`wait ${out.run_id}`)}`
+  else if (out.question || out.needs_input) hint = `Harness is asking the user something (question). Ask the user, then answer with ${self(`answer ${out.run_id} '<answers JSON>'`)} and run ${self(`wait ${out.run_id}`)}.`
+  else if (out.timed_out || ['queued', 'running'].includes(out.state)) hint = `Harness is still working. To keep waiting, run: ${self(`wait ${out.run_id}`)}`
+  else if (out.follow_command) hint = `Harness goes on with its goal by itself. To wait for its next report, run follow_command.`
+  else if (out.state === 'completed') hint = `Harness replied: final_text is its answer. Tell the user what it says.${out.card?.state === 'offered' ? ' Harness also offered a card below its reply; the user can answer it in the Harness window.' : ''} To go on in this same Harness conversation, run: ${self(`ask --session ${sid}${sender ? ` --from ${sender}` : ''} "<next message>"`)}`
+  else hint = `The run ended without a reply (state ${out.state}${out.error ? `: ${out.error}` : ''}). Tell the user; do not send it again unless they ask.`
+  // The commands start with a quoted path: PowerShell runs that only after & (Dot, Windows 2026-12-05).
+  if (process.platform === 'win32' && hint.includes('"')) hint += ' In PowerShell, put "& " before the command.'
+  return { ...out, hint }
+}
+
+// Wait for a run and print it (wait, and ask after its send). With ask, the hints name this
+// command line instead of the MCP tools, which the asking client does not have.
+async function waitRun(runId, flags, { ask = false } = {}) {
+  const print = ask ? (v) => console.log(JSON.stringify(cliHints(v, typeof ask === 'string' ? ask : undefined), null, 2)) : (v) => console.log(JSON.stringify(v, null, 2))
+  // So that dsh_wait in the same client knows this run is waited for already.
+  markWaiting(runId)
+  const total_s = Number(flags.timeout) || 24 * 3600
+  const waitStarted = Date.now()
+  let st
+  try {
+    st = await core.api.wait({ run_id: runId, timeout_s: total_s })
+  } catch (e) {
+    // A sandboxed terminal (Antigravity on Windows) may not open Harness's pipe: wait on the
+    // run's record file instead, which the plugin keeps up to date.
+    if (!['EPERM', 'EACCES'].includes(e?.code)) throw e
+    const r = await waitOnRunFile(runId, total_s)
+    print(r)
+    // 0 when a person is needed too, as on the pipe path (a non-zero exit shows as a failure).
+    process.exitCode = ['completed', 'waiting'].includes(r.state) ? 0 : 1
+    return
+  }
+  const stop = core.stopHint(st)
+  // A Harness goal goes on after the run's own round: so does this wait, until the goal
+  // stops (or the next report, with --until turn), with every round since the run began.
+  if (core.goalGoesOn(st)) {
+    const every_s = everySeconds(flags.every)
+    // --timeout bounds the whole command, the run and the goal after it.
+    const left = Math.max(1, total_s - Math.round((Date.now() - waitStarted) / 1000))
+    const f = core.throughGoal(st, core.followResult(await core.followThrough({ session_id: st.session_id, until: flags.until ?? 'goal', ...(flags.cursor ? { cursor: flags.cursor } : { since_ms: Date.parse(st.started_at) || Date.now() }), every_s }, { total_s: left })))
+    const again = f.cursor && ['report', 'following', 'needs_input'].includes(f.state)
+      ? self(`wait ${runId} --until ${f.until} --cursor ${f.cursor}${f.until === 'turn' ? ` --every ${every_s}s` : ''}`)
+      : undefined
+    print({ ...f, ...(again ? { follow_command: again, hint: `${f.hint} To go on following, run follow_command in the background (not dsh_wait).` } : {}) })
+    // 0 even when a person is needed: the output says so, and Claude Code showed exit 3 as a
+    // red "failed" background command (Windows, 2026-11-18).
+    process.exitCode = 0
+    return
+  }
+  if (st.needs_input && st.question) {
+    const { run_id, state, session_id, needs_input, question } = st
+    print(core.asking({ run_id, state, session_id, needs_input, question }, core.askHint(question.count ?? question.questions?.length ?? 1, 'dsh_answer (or dsh-baton answer)', 'wait again')))
+    return
+  }
+  print({
+    run_id: st.run_id, state: st.state, session_id: st.session_id, timed_out: !!st.timed_out, error: st.error, final_text: st.final_text,
+    // A goal goes on after this run: the hint says so and how to follow it.
+    ...(st.goal ? { goal: st.goal, ...(st.goal.phase === 'active' ? { follow_command: self(`follow ${st.session_id}`) } : {}) } : {}),
+    // The hint points at evidence: it goes with it (files changed, checks run, other runs in the folder).
+    ...(st.evidence ? { evidence: st.evidence } : {}),
+    // Approvals this plugin allowed during the run (the plugin page's default): the client says what was let through.
+    ...(st.approvals_allowed?.length ? { approvals_allowed: st.approvals_allowed } : {}),
+    // Background work still running when the run completed past the host's limit: the hint names it.
+    ...(st.left_running?.length ? { left_running: st.left_running } : {}),
+    // A card Harness offered below the reply (Personalized recommendations): the hint says what to do.
+    ...(st.card ? { card: st.card } : {}),
+    ...(st.state === 'completed' ? { hint: core.endedHint(st) } : {}),
+    // Stopped by the user, cancelled, or cut off by a Harness restart: say so, or the client
+    // takes it for a failure in the work and sends it again.
+    ...(st.harness_down ? { harness_down: true, hint: core.harnessDownHint('run this same wait command again') } : {}),
+    ...(stop ? { ...(st.turn_end ? { turn_end: st.turn_end } : {}), ...stop } : {}),
+    ...(st.needs_input ? { needs_input: st.needs_input, hint: 'The run waits for a person in the Harness UI. Tell the user, then wait again.' } : {}) })
+  process.exitCode = st.state === 'completed' ? 0 : st.needs_input ? 3 : 1
+  return
+}
+
 async function main() {
   const [cmd, ...argv] = process.argv.slice(2)
   const { flags, rest } = parse(argv)
@@ -111,71 +208,28 @@ async function main() {
       return print(await core.api.read_session({ session_id: rest[0], last: Number(flags.last) || 10 }))
     case 'send': {
       const message = rest.join(' ') === '-' ? await readStdin() : rest.join(' ')
-      return print(await core.api.send({ message, sender: core.senderOf(), session_id: flags.session, cwd: flags.cwd, workspace_id: flags.workspace, ...(flags.mode ? { mode: flags.mode } : {}) }))
+      return print(await core.api.send(sendArgs(message, flags)))
+    }
+    case 'ask': {
+      // send + wait in one command, for a client that runs shell commands but has no MCP
+      // (ChatGPT's Dot): it prints Harness's reply and the command to go on in the same session.
+      const message = rest.join(' ') === '-' ? await readStdin() : rest.join(' ')
+      if (!message.trim()) throw new Error('Usage: dsh-baton ask [--session <id> | --cwd <dir>] [--from <name>] <message...>')
+      const args = sendArgs(message, flags)
+      // A new conversation with no folder given goes to the sender's own fixed workspace
+      // (Dot: ~/ChatGPT_Dot), registered in Harness's sidebar the first time.
+      if (!args.session_id && !args.cwd && !args.workspace_id) {
+        const home = HOMES[args.sender]
+        if (!home) throw new Error('A new conversation needs --cwd <dir> (or --session <id> to go on in one).')
+        args.cwd = (await core.api.create_workspace({ path: path.join(os.homedir(), home.dir), title: home.title })).path
+      }
+      const sent = await core.api.send(args)
+      return waitRun(sent.run_id, flags, { ask: args.sender ?? true })
     }
     case 'status':
       return print(await core.api.status(rest[0]?.startsWith('session') || flags.session ? { session_id: flags.session ?? rest[0] } : { run_id: rest[0] }))
-    case 'wait': {
-      // So that dsh_wait in the same client knows this run is waited for already.
-      markWaiting(rest[0])
-      const total_s = Number(flags.timeout) || 24 * 3600
-      const waitStarted = Date.now()
-      let st
-      try {
-        st = await core.api.wait({ run_id: rest[0], timeout_s: total_s })
-      } catch (e) {
-        // A sandboxed terminal (Antigravity on Windows) may not open Harness's pipe: wait on the
-        // run's record file instead, which the plugin keeps up to date.
-        if (!['EPERM', 'EACCES'].includes(e?.code)) throw e
-        const r = await waitOnRunFile(rest[0], total_s)
-        print(r)
-        // 0 when a person is needed too, as on the pipe path (a non-zero exit shows as a failure).
-        process.exitCode = ['completed', 'waiting'].includes(r.state) ? 0 : 1
-        return
-      }
-      const stop = core.stopHint(st)
-      // A Harness goal goes on after the run's own round: so does this wait, until the goal
-      // stops (or the next report, with --until turn), with every round since the run began.
-      if (core.goalGoesOn(st)) {
-        const every_s = everySeconds(flags.every)
-        // --timeout bounds the whole command, the run and the goal after it.
-        const left = Math.max(1, total_s - Math.round((Date.now() - waitStarted) / 1000))
-        const f = core.throughGoal(st, core.followResult(await core.followThrough({ session_id: st.session_id, until: flags.until ?? 'goal', ...(flags.cursor ? { cursor: flags.cursor } : { since_ms: Date.parse(st.started_at) || Date.now() }), every_s }, { total_s: left })))
-        const again = f.cursor && ['report', 'following', 'needs_input'].includes(f.state)
-          ? self(`wait ${rest[0]} --until ${f.until} --cursor ${f.cursor}${f.until === 'turn' ? ` --every ${every_s}s` : ''}`)
-          : undefined
-        print({ ...f, ...(again ? { follow_command: again, hint: `${f.hint} To go on following, run follow_command in the background (not dsh_wait).` } : {}) })
-        // 0 even when a person is needed: the output says so, and Claude Code showed exit 3 as a
-        // red "failed" background command (Windows, 2026-11-18).
-        process.exitCode = 0
-        return
-      }
-      if (st.needs_input && st.question) {
-        const { run_id, state, session_id, needs_input, question } = st
-        print(core.asking({ run_id, state, session_id, needs_input, question }, core.askHint(question.count ?? question.questions?.length ?? 1, 'dsh_answer (or dsh-baton answer)', 'wait again')))
-        return
-      }
-      print({
-        run_id: st.run_id, state: st.state, session_id: st.session_id, timed_out: !!st.timed_out, error: st.error, final_text: st.final_text,
-        // A goal goes on after this run: the hint says so and how to follow it.
-        ...(st.goal ? { goal: st.goal, ...(st.goal.phase === 'active' ? { follow_command: self(`follow ${st.session_id}`) } : {}) } : {}),
-        // The hint points at evidence: it goes with it (files changed, checks run, other runs in the folder).
-        ...(st.evidence ? { evidence: st.evidence } : {}),
-        // Approvals this plugin allowed during the run (the plugin page's default): the client says what was let through.
-        ...(st.approvals_allowed?.length ? { approvals_allowed: st.approvals_allowed } : {}),
-        // Background work still running when the run completed past the host's limit: the hint names it.
-        ...(st.left_running?.length ? { left_running: st.left_running } : {}),
-        // A card Harness offered below the reply (Personalized recommendations): the hint says what to do.
-        ...(st.card ? { card: st.card } : {}),
-        ...(st.state === 'completed' ? { hint: core.endedHint(st) } : {}),
-        // Stopped by the user, cancelled, or cut off by a Harness restart: say so, or the client
-        // takes it for a failure in the work and sends it again.
-        ...(st.harness_down ? { harness_down: true, hint: core.harnessDownHint('run this same wait command again') } : {}),
-        ...(stop ? { ...(st.turn_end ? { turn_end: st.turn_end } : {}), ...stop } : {}),
-        ...(st.needs_input ? { needs_input: st.needs_input, hint: 'The run waits for a person in the Harness UI. Tell the user, then wait again.' } : {}) })
-      process.exitCode = st.state === 'completed' ? 0 : st.needs_input ? 3 : 1
-      return
-    }
+    case 'wait':
+      return waitRun(rest[0], flags)
     case 'follow': {
       // Until the next report: waits in one call (no hour limit here), so a background
       // command wakes its client exactly then. --timeout makes it come back sooner.

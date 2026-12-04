@@ -1,0 +1,26 @@
+{
+  "name": "dsh-baton",
+  "version": "0.6.22",
+  "description": "The dsh-baton command line under its short name: `npx dsh-baton ask \"...\"` hands a task to a local DeepSeek Harness and prints the reply. Same as the `dsh-baton` command of dsh-baton-mcp.",
+  "type": "module",
+  "bin": {
+    "dsh-baton": "cli.mjs"
+  },
+  "files": [
+    "cli.mjs",
+    "README.md"
+  ],
+  "dependencies": {
+    "dsh-baton-mcp": "0.6.22"
+  },
+  "engines": {
+    "node": ">=22.15"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JialaoLiu/dsh-baton.git",
+    "directory": "cli-alias"
+  },
+  "homepage": "https://github.com/JialaoLiu/dsh-baton#readme"
+}

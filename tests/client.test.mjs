@@ -82,6 +82,13 @@ test('Harness 0.2.2: the label sits in the seat above user messages; steering ke
   assert.equal(seat.options.select({ source: { kind: 'user' }, kind: 'user' }), null)
   assert.equal(seat.options.select({ source: { rpcId: 'dsh-bridge.codex.x' } }), 'codex')
   assert.match(JSON.stringify(seat.component({ matched: 'codex' })), /sentFrom:ChatGPT/)
+  // Dot, through the command line: shown as ChatGPT, as Codex is, with the same mark.
+  assert.equal(seat.options.select({ source: { rpcId: 'dsh-baton.dot.x' } }), 'dot')
+  const dot = JSON.stringify(seat.component({ matched: 'dot' }))
+  assert.match(dot, /sentFrom:ChatGPT"/)
+  // The label's first child is its Icon: drawn, Dot's is Codex's ChatGPT mark.
+  const icon = (sender) => { const label = seat.component({ matched: sender }); const div = typeof label.type === 'function' ? label.type(label.props) : label; const i = div.children[0]; return JSON.stringify(i.type(i.props)) }
+  assert.equal(icon('dot'), icon('codex'), 'the ChatGPT mark')
 })
 
 test('a wrapped renderer in Harness 0.2.2 gets a chain renderer that draws nothing', () => {

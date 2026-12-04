@@ -283,6 +283,7 @@ dsh-baton sessions --cwd ~/code/new-app
 dsh-baton send --cwd ~/code/new-app "搭项目骨架"
 dsh-baton send --session session-xxxx "继续：补上测试"
 dsh-baton send --session session-xxxx --mode steer "插话：先别改 API"
+dsh-baton ask --cwd ~/code/new-app "这个项目是做什么的？"   # 发送并等待，一条命令打印回复
 dsh-baton wait hrun-xxxx              # 阻塞到结束，打印最终回复；成功退出码 0
 dsh-baton status hrun-xxxx
 dsh-baton follow session-xxxx --until turn --every 10m   # 跟进会话的 Harness 目标：阻塞到下一份报告
@@ -293,6 +294,15 @@ dsh-baton rename-workspace ~/code/new-app 新名字
 ```
 
 （从源码运行时用 `node src/cli.mjs …`。）
+
+</details>
+
+<details>
+<summary>ChatGPT Dot</summary>
+
+Dot 跑在 OpenAI 云端，不会加载你电脑上的 MCP 服务器。但它连上你的电脑后能在上面跑命令，这就够了：`ask` 一条命令把任务交给 Harness 并打印回复，Harness 里这条消息和 Codex 的一样，标着由 ChatGPT 发送。不指定文件夹时，Dot 的对话都进固定的工作区 `~/ChatGPT_Dot`（侧边栏显示 ChatGPT Dot）。跟 Dot 说一次：
+
+> 以后我让你用 DSH 或 dsh-baton 时，在我电脑上运行 `npx -y dsh-baton ask --from dot "<任务>"`，把回复告诉我。要在同一个 Harness 对话里接着聊，就运行输出 hint 里的命令。这件事不要操控屏幕。
 
 </details>
 

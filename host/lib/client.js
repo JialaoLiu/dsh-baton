@@ -30,7 +30,9 @@ window.__ModuleLoader__.load({
     // dsh-bridge: messages sent before the project was renamed.
     const RPC_RE = /^dsh-(?:baton|bridge)\.([a-z0-9-]{1,32})\./
     // Codex shows as ChatGPT, the way the ChatGPT app labels its own cross-chat messages.
-    const NAMES = { claude: 'Claude', codex: 'ChatGPT', antigravity: 'Antigravity' }
+    // Dot (ChatGPT's own agent, through the command line) shows as ChatGPT too, with its mark;
+    // the run records still say dot.
+    const NAMES = { claude: 'Claude', codex: 'ChatGPT', antigravity: 'Antigravity', dot: 'ChatGPT' }
 
     const PACKAGE = 'dsh-baton-host'
     const SETUP = 'npx -y dsh-baton-mcp setup'
@@ -447,7 +449,7 @@ window.__ModuleLoader__.load({
     // Any other sender: a speech bubble with an arrow, "came in from another conversation".
     function Icon({ sender }) {
       const box = { width: 14, height: 14, 'aria-hidden': true, style: { flex: 'none' } }
-      const mark = MARKS[sender]
+      const mark = MARKS[sender === 'dot' ? 'codex' : sender]
       if (mark) return h('svg', { ...box, viewBox: mark.viewBox }, h('path', { d: mark.d, fill: 'currentColor' }))
       return h('svg', { ...box, viewBox: '0 0 16 16', fill: 'none' },
         h('path', { d: 'M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z', stroke: 'currentColor', strokeWidth: 1.2, strokeLinejoin: 'round' }),
