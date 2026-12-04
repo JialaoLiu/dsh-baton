@@ -161,16 +161,11 @@ test('Antigravity: no cwd means the conversation\'s project folder; without a pr
     const inProject = await sendFrom({ clientName: 'antigravity-client', cwd: root, args: { message: 'hi' }, meta: agMeta(ag.data, 'c-proj') })
     assert.equal(inProject.host.cwd, project)
     assert.equal(inProject.host.sender, 'antigravity')
-    // Antigravity wakes the model when a background command exits: it is told to wait that way.
-    if (process.platform === 'win32') {
-      // Antigravity's terminal there may not open Harness's pipe: it waits with dsh_wait.
-      assert.equal(inProject.reply.wait_command, undefined)
-      assert.match(inProject.reply.hint, /^Run started\. Call dsh_wait with this run_id/)
-    } else {
-      assert.match(inProject.reply.wait_command, / wait hrun-1$/)
-      assert.match(inProject.reply.hint, /^Run started\. Run wait_command now as a background terminal command and end your turn: Antigravity wakes you when it exits/)
-      assert.match(inProject.reply.hint, /Do not call dsh_wait for it\./)
-    }
+    // Antigravity wakes the model when a background command exits: it is told to wait that way,
+    // on Windows too (where the command falls back to the run record if the pipe is refused).
+    assert.match(inProject.reply.wait_command, / wait hrun-1$/)
+    assert.match(inProject.reply.hint, /^Run started\. Run wait_command now as a background terminal command and end your turn: Antigravity wakes you when it exits/)
+    assert.match(inProject.reply.hint, /Do not call dsh_wait for it\./)
     // A sub-agent's conversation has no row of its own: its root conversation's folder.
     const child = await sendFrom({ clientName: 'antigravity-client', cwd: root, args: { message: 'hi' }, meta: agMeta(ag.data, 'c-child', 'c-proj') })
     assert.equal(child.host.cwd, project)

@@ -287,3 +287,19 @@ test('a mark inside other brackets is cleaned ("Markdown（.md，推荐）") and
   assert.deepEqual(q.questions[0].harness_suggested, { number: 2, label: 'Markdown（.md）' })
 })
 
+
+test('a reply that offered a Harness card says so in the hint: the user decides, dsh_card acts', () => {
+  const card = { call_id: 'c1', kind: 'personalized_page', title: 'Water log', brief: 'b', details: { slot: 'sidebar-left' }, state: 'offered', choices: ['create', 'not_now'] }
+  const hint = core.endedHint({ state: 'completed', card, evidence: { changes: { created: [], modified: [], deleted: [] } } })
+  assert.match(hint, /Harness offered a card below its reply \(card: personalized_page, "Water log"\); only the Harness window shows it/)
+  assert.doesNotMatch(hint, /act on it for run_id/, 'no run_id here: the card is named by call_id')
+  const withRun = core.endedHint({ state: 'completed', run_id: 'hrun-1', card })
+  assert.match(withRun, /When they answer, act on it for run_id "hrun-1": dsh_card \{"run_id": "hrun-1", "choice": "<choice>"\}, or dsh_call \{"name": "dsh_card", "arguments": \{"run_id": "hrun-1", "choice": "<choice>"\}\} when your tool list lacks dsh_card; choice is one of create, not_now\. A no \("不用了", "not now"\) is not_now\./)
+  assert.match(withRun, /If the user says nothing about it, leave it\./)
+  assert.doesNotMatch(withRun, /Leaving the card alone is fine/)
+  assert.match(hint, /minutes and many tokens/)
+  assert.match(core.endedHint({ state: 'completed', card: { ...card, kind: 'official_plugin', choices: ['enable', 'not_now'] } }), /enable turns that Harness plugin on for every session/)
+  // Acted on already, or replaced: nothing to ask.
+  assert.doesNotMatch(core.endedHint({ state: 'completed', card: { ...card, state: 'creating', choices: ['cancel'] } }), /offered a card/)
+  assert.doesNotMatch(core.endedHint({ state: 'completed' }), /offered a card/)
+})

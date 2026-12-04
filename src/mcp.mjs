@@ -513,6 +513,23 @@ const TOOLS = [
     },
   },
   {
+    name: 'dsh_card',
+    hidden: true, // not in Codex's tools/list; reachable directly or through dsh_call
+    annotations: annotations('Act on Harness card', hints(false, false, false)),
+    description: 'Act on the card a Harness reply offered (card in dsh_wait or dsh_status, from Harness\'s Personalized recommendations): what its button in the Harness window does. Only on the user\'s answer. choice: create (build the proposed page in the background; minutes and many tokens), enable (turn the proposed Harness plugin on), not_now (dismiss), cancel (stop a page being built), undo (remove a created page), restore (bring an undone page back). Returns status (accepted: work started; settled; refused with reason) and the card as it is now.',
+    inputSchema: {
+      type: 'object', required: ['choice'], properties: {
+        run_id: str('Run whose reply offered the card'),
+        session_id: str('Instead of run_id: the session; acts on its newest card unless call_id is given'),
+        call_id: str('card.call_id, for an older card of the session'),
+        choice: { type: 'string', enum: ['create', 'enable', 'not_now', 'cancel', 'undo', 'restore'], description: 'One of card.choices' },
+        slot: { type: 'string', enum: ['sidebar-left', 'sidebar-right', 'page'], description: 'For create: where the page goes, when the user picks another place than card.details.slot' },
+        custom_location: str('For create: the user\'s own words for where the page goes, instead of slot'),
+      },
+    },
+    run: (a) => core.api.card(a),
+  },
+  {
     name: 'dsh_rename_session',
     hidden: true, // not in Codex's tools/list; reachable directly or through dsh_call
     annotations: annotations('Rename session', EDIT),

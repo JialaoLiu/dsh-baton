@@ -27,6 +27,7 @@ async function waitOnRunFile(runId, total_s) {
     run_id: runId, state: rec.state, session_id: rec.sessionId, timed_out: !ended,
     ...(rec.finalText ? { final_text: rec.finalText } : {}),
     ...(rec.error ? { error: rec.error } : {}),
+    ...(rec.card ? { card: rec.card } : {}),
     hint: !ended ? 'Still running. Run this same wait command again in the background.'
       : rec.state === 'waiting' ? 'The run stopped to ask a person. Call dsh_wait with this run_id: it returns the question at once.'
       : 'The run has ended. Call dsh_wait with this run_id once: it returns at once with the full result (evidence, checks).',
@@ -164,6 +165,8 @@ async function main() {
         ...(st.approvals_allowed?.length ? { approvals_allowed: st.approvals_allowed } : {}),
         // Background work still running when the run completed past the host's limit: the hint names it.
         ...(st.left_running?.length ? { left_running: st.left_running } : {}),
+        // A card Harness offered below the reply (Personalized recommendations): the hint says what to do.
+        ...(st.card ? { card: st.card } : {}),
         ...(st.state === 'completed' ? { hint: core.endedHint(st) } : {}),
         // Stopped by the user, cancelled, or cut off by a Harness restart: say so, or the client
         // takes it for a failure in the work and sends it again.

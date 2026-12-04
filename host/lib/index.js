@@ -266,6 +266,7 @@ export function apply(ctx) {
     ...(run.humanInputs?.length ? { human_interjections: run.humanInputs } : {}),
     ...(run.approvalsAllowed?.length ? { approvals_allowed: run.approvalsAllowed } : {}),
     ...(run.question ? { question: run.question } : {}),
+    ...(run.card ? { card: cardNow(run) } : {}),
     ...(tail ? { recent_events: run.events.slice(-tail) } : {}),
   })
 
@@ -289,6 +290,7 @@ export function apply(ctx) {
   function settle(run, state, extra = {}) {
     if (!isActive(run)) return
     Object.assign(run, extra, { state, endedAt: new Date().toISOString() })
+    if (state === 'completed' && !run.card) run.card = cardOfRun(run) ?? undefined
     for (const resolve of waiters.get(run.id) ?? []) resolve()
     waiters.delete(run.id)
     persist(run)
@@ -1046,6 +1048,7 @@ export function apply(ctx) {
   let goalsService = null
   let agentsService = null
   let teamsService = null
+  let cardsService = null // Harness's actionCards (the Personalized recommendations experiment), when on
   const activations = new Map() // sessionId -> 'armed' | 'disarmed', from goal/activation-changed
   ctx.on('goal/activation-changed', guard('goal activation', ({ sessionId, goal } = {}) => {
     if (!sessionId) return
@@ -1680,6 +1683,93 @@ export function apply(ctx) {
     return agent
   }
 
+  // --- action cards ------------------------------------------------------------------
+  // With Harness's Personalized recommendations experiment on, the model may end a turn with
+  // one card below its answer (propose_action): a page to create, or a built-in plugin to
+  // enable. Nothing runs until someone acts on it, and the Harness window is the only place
+  // that shows it. A run reports the card its own turns offered (run.card), and card() acts on
+  // it the way the card's buttons do. Harness shows no card in PTC mode.
+  const CARD_KINDS = { create_personalized_page: 'personalized_page', enable_official_plugin: 'official_plugin' }
+  // What can be done next, by kind and phase: the card's own buttons.
+  const PAGE_RETRY = ['cancelled', 'failed', 'interrupted', 'unconfirmed']
+  function cardChoices(action, phase) {
+    if (action === 'create_personalized_page') {
+      if (phase === 'offered' || PAGE_RETRY.includes(phase)) return ['create', 'not_now']
+      if (phase === 'creating') return ['cancel']
+      if (phase === 'installed') return ['undo']
+      if (phase === 'removed') return ['restore']
+      return []
+    }
+    if (action === 'enable_official_plugin') return phase === 'offered' || phase === 'failed' || phase === 'unconfirmed' ? ['enable', 'not_now'] : []
+    return phase === 'offered' ? ['not_now'] : []
+  }
+  // The open session's cards, or null when this Harness has no cards or the session is not loaded.
+  function cardView(sessionId) {
+    try {
+      const session = agentsService?.get?.(sessionId)?.session
+      return session && typeof cardsService?.view === 'function' ? cardsService.view(session) : null
+    } catch { return null }
+  }
+  const cardIds = (sessionId) => Object.keys(cardView(sessionId)?.proposals ?? {})
+  function publicCard(view, callId) {
+    const p = view?.proposals?.[callId]
+    if (!p) return null
+    const decision = view.decisions?.[callId]
+    // A newer card replaces an unstarted one (Harness derives this; it is never recorded).
+    const newer = Object.values(view.proposals).some((o) => o.turn > p.turn)
+    const phase = decision?.phase ?? (newer ? 'replaced' : 'offered')
+    return {
+      call_id: callId, kind: CARD_KINDS[p.action] ?? p.action, title: p.title, brief: p.brief, details: p.details,
+      state: phase, ...(decision?.data ? { data: decision.data } : {}), choices: cardChoices(p.action, phase),
+    }
+  }
+  // The newest card this run's turns offered, read when the run ends.
+  function cardOfRun(run) {
+    const view = cardView(run.sessionId)
+    if (!view) return null
+    const before = new Set(run.cardsBefore ?? [])
+    const mine = Object.values(view.proposals).filter((p) => !before.has(p.callId)).sort((a, b) => b.turn - a.turn)[0]
+    return mine ? publicCard(view, mine.callId) : null
+  }
+  // A run's card as it stands now (the user may have clicked it in Harness meanwhile).
+  const cardNow = (run) => (run.card ? publicCard(cardView(run.sessionId), run.card.call_id) ?? run.card : null)
+
+  const CARD_VERBS = { create: 'create', enable: 'enable', not_now: 'dismiss', cancel: 'cancel', undo: 'undo', restore: 'restore' }
+  const CARD_REFUSALS = {
+    'not-live-root': 'the session is not open in Harness right now',
+    unknown: 'Harness has no such card in this session',
+    unavailable: 'the card cannot do that now (its feature may be switched off, or it was replaced or dismissed)',
+    'access-denied': 'Harness refused the profile change',
+    'read-only': 'the session is read-only',
+    'invalid-location': 'the location is not one of sidebar-left, sidebar-right or page',
+    closing: 'Harness is closing',
+  }
+  // choice: create | enable | not_now | cancel | undo | restore. slot / custom_location only for create.
+  async function actOnCard({ run_id, session_id, call_id, choice, slot, custom_location } = {}) {
+    const run = run_id ? getRun(run_id) : null
+    const sessionId = run?.sessionId ?? session_id
+    if (!sessionId) throw new Error('Give run_id (or session_id) of the run whose card to act on.')
+    if (typeof cardsService?.act !== 'function') throw new Error('This Harness shows no action cards: the Personalized recommendations plugin is off.')
+    const verb = CARD_VERBS[choice]
+    if (!verb) throw new Error(`choice must be one of ${Object.keys(CARD_VERBS).join(', ')}`)
+    const agent = await liveAgent(sessionId)
+    if (!agent) throw new Error(`Session ${sessionId} cannot be opened in Harness right now.`)
+    const view = cardsService.view(agent.session)
+    const id = call_id ?? run?.card?.call_id ?? Object.values(view.proposals).sort((a, b) => b.turn - a.turn)[0]?.callId
+    const proposal = id ? view.proposals[id] : null
+    if (!proposal) throw new Error(`Session ${sessionId} has no card${call_id ? ` ${call_id}` : ''}.`)
+    const payload = verb === 'create'
+      ? { slot: slot ?? proposal.details?.slot, ...(custom_location ? { customLocation: custom_location } : {}) }
+      : verb === 'dismiss' && slot ? { slot } : undefined
+    const result = await cardsService.act(agent, id, verb, payload)
+    const card = publicCard(cardsService.view(agent.session), id)
+    if (run?.card?.call_id === id && card) { run.card = card; persist(run) }
+    return {
+      session_id: sessionId, ...(run ? { run_id: run.id } : {}), status: result?.status ?? 'unknown',
+      ...(result?.reason ? { reason: CARD_REFUSALS[result.reason] ?? result.reason } : {}), card,
+    }
+  }
+
   // --- /goal ------------------------------------------------------------------------
   // Harness runs /goal as a composer command (commands.execute), not as text for the model:
   // sent as a prompt it set no goal (Windows rc.2 on 11-17, Mac rc.5 on 11-21). So a leading
@@ -1854,6 +1944,7 @@ export function apply(ctx) {
     const admitted = controller.prompt({ sessionId, requestId: run.requestId, content: [{ type: 'text', text: goalCmd ? `${message}\n\n${GOAL_NOTE}` : message }], mode }, signal())
       .then(async () => {
         run.admitted = true // in Harness's queue (or conversation) now
+        run.cardsBefore = cardIds(sessionId) // a card offered later is this run's
         if (goalCmd) await setGoal(run, goalCmd, message)
         if (drift) rememberDefault(drift.now)
         return true
@@ -2025,6 +2116,7 @@ export function apply(ctx) {
     list_runs: ({ limit = 10, session_id } = {}) => [...runs.values()].reverse().filter((r) => !session_id || r.sessionId === session_id).slice(0, limit).map((r) => publicRun(r, 0)),
     update_queued: updateQueued,
     answer: answerQuestion,
+    card: actOnCard,
   }
 
   // --- local socket (owner-only) ---------------------------------------------
@@ -2169,6 +2261,10 @@ export function apply(ctx) {
     ctx.inject(['agents'], (child) => {
       agentsService = child.agents
       child.effect(() => () => { if (agentsService === child.agents) agentsService = null }, 'dsh-baton-host agents')
+    })
+    ctx.inject(['actionCards'], (child) => {
+      cardsService = child.actionCards
+      child.effect(() => () => { if (cardsService === child.actionCards) cardsService = null }, 'dsh-baton-host action cards')
     })
     ctx.inject(['agentTeams'], (child) => {
       teamsService = child.agentTeams

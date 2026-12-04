@@ -22,7 +22,7 @@ process.env.DSH_BATON_AUTO_REGISTER = '0'
 // goal: sessionId -> the goal projection's wire value (Harness's values.goal);
 // log: sessionId -> the session's event log as inspect returns it; goals / agents: Harness's
 // goals and agents services, reached through inject.
-function startHost({ activity = () => [], sessions = [], workspaces = [], archived = [], sock: sockPath, home, web, settings, queue = false, recheckMs = 300, models, account, goal, log, goals, agents, agentTeams, promptGate } = {}) {
+function startHost({ activity = () => [], sessions = [], workspaces = [], archived = [], sock: sockPath, home, web, settings, queue = false, recheckMs = 300, models, account, goal, log, goals, agents, agentTeams, actionCards, promptGate } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-'))
   // Run records go to the bridge home: keep them out of the real ~/.dsh-baton.
   const homeDir = home ?? path.join(dir, 'bridge')
@@ -42,9 +42,9 @@ function startHost({ activity = () => [], sessions = [], workspaces = [], archiv
     effect: (fn) => disposers.push(fn()),
     waterfall: async (ev, { sessionId }) => activity(sessionId),
     logger: { info: () => {}, error: (m) => logs.push(m) },
-    ...(web || settings || models?.viaInject || account || goals || agents || agentTeams ? {
+    ...(web || settings || models?.viaInject || account || goals || agents || agentTeams || actionCards ? {
       inject: (deps, fn) => {
-        const services = { webServer: web, settings, agentDefaultModel: models?.viaInject ? models.agentDefaultModel : undefined, accountController: account, goals, agents, agentTeams }
+        const services = { webServer: web, settings, agentDefaultModel: models?.viaInject ? models.agentDefaultModel : undefined, accountController: account, goals, agents, agentTeams, actionCards }
         if (deps.every((d) => services[d])) fn({ effect: (f) => disposers.push(f()), ...services })
       },
     } : {}),
@@ -2144,3 +2144,90 @@ test('the settings route after review: a save from another machine is refused, a
   assert.deepEqual([saved.code, saved.body.supported, saved.body.approvals], [200, false, 'ask'])
 })
 
+
+// Harness's actionCards service (Personalized recommendations): the session's proposals and
+// decisions, and act() as a card's button calls it.
+function fakeCards() {
+  const views = {}
+  const view = (session) => (views[session.id] ??= { proposals: {}, decisions: {} })
+  const acted = []
+  const cards = {
+    view,
+    propose: (sessionId, callId, turn, action, details) => { view({ id: sessionId }).proposals[callId] = { callId, turn, action, title: `card ${callId}`, brief: `what ${callId} does`, details } },
+    act: async (agent, callId, verb, payload) => {
+      acted.push([agent.id, callId, verb, payload])
+      const p = view(agent.session).proposals[callId]
+      if (!p) return { status: 'refused', reason: 'unknown' }
+      if (verb === 'restore') return { status: 'refused', reason: 'unavailable' }
+      const phase = { create: 'creating', dismiss: 'dismissed', enable: 'enabled' }[verb]
+      view(agent.session).decisions[callId] = { callId, action: p.action, phase, ...(payload ? { data: payload } : {}) }
+      return verb === 'create' ? { status: 'accepted' } : { status: 'settled', decision: view(agent.session).decisions[callId] }
+    },
+  }
+  return { cards, acted }
+}
+
+test('action cards: a run reports the card its own turn offered, and card acts on it as its button does', async (t) => {
+  const { cards, acted } = fakeCards()
+  const agents = { get: (id) => ({ id, session: { id } }) }
+  const h = startHost({ actionCards: cards, agents })
+  t.after(h.close); await h.ready
+  // An older card of the session (the next one made is new-1) is not this run's.
+  cards.propose('new-1', 'call-old', 0, 'enable_official_plugin', { name: 'x' })
+  const first = await h.call('send', { message: 'a water log page I keep', cwd: W })
+  const sid = first.session_id
+  assert.equal(sid, 'new-1')
+  const s = S(sid)
+  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[0].requestId)); h.emit(...s.status('running'))
+  h.emit(...s.text('no card this time')); h.emit(...s.turnEnd()); h.emit(...s.status('idle'))
+  const plain = await h.call('wait', { run_id: first.run_id, timeout_s: 5 })
+  assert.equal(plain.state, 'completed')
+  assert.equal('card' in plain, false, 'a card from before the run is not reported')
+
+  const run = await h.call('send', { message: 'a water log page I keep', session_id: sid })
+  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[1].requestId)); h.emit(...s.status('running'))
+  cards.propose(sid, 'call-1', 2, 'create_personalized_page', { slot: 'sidebar-left' })
+  h.emit(...s.text('Click Create below')); h.emit(...s.turnEnd()); h.emit(...s.status('idle'))
+  const st = await h.call('wait', { run_id: run.run_id, timeout_s: 5 })
+  assert.deepEqual(st.card, { call_id: 'call-1', kind: 'personalized_page', title: 'card call-1', brief: 'what call-1 does', details: { slot: 'sidebar-left' }, state: 'offered', choices: ['create', 'not_now'] })
+  assert.equal((await h.call('status', { run_id: run.run_id })).card.state, 'offered')
+
+  // create takes the card's own place unless another is given
+  const made = await h.call('card', { run_id: run.run_id, choice: 'create' })
+  assert.deepEqual(acted.at(-1), [sid, 'call-1', 'create', { slot: 'sidebar-left' }])
+  assert.equal(made.status, 'accepted')
+  assert.deepEqual([made.card.state, made.card.choices], ['creating', ['cancel']])
+  assert.equal((await h.call('status', { run_id: run.run_id })).card.state, 'creating', 'the run shows the card as it is now')
+  await h.call('card', { run_id: run.run_id, choice: 'create', slot: 'page', custom_location: 'next to Chat' })
+  assert.deepEqual(acted.at(-1)[3], { slot: 'page', customLocation: 'next to Chat' })
+
+  // by session: the newest card, or the one named; not_now dismisses
+  const no = await h.call('card', { session_id: sid, call_id: 'call-old', choice: 'not_now' })
+  assert.deepEqual(acted.at(-1), [sid, 'call-old', 'dismiss', undefined])
+  assert.deepEqual([no.status, no.card.state, no.card.kind], ['settled', 'dismissed', 'official_plugin'])
+  const refused = await h.call('card', { session_id: sid, choice: 'restore' })
+  assert.equal(acted.at(-1)[1], 'call-1')
+  assert.equal(refused.status, 'refused')
+  assert.match(refused.reason, /cannot do that now/)
+  await assert.rejects(h.call('card', { session_id: sid, choice: 'build' }), /choice must be one of create, enable, not_now, cancel, undo, restore/)
+  await assert.rejects(h.call('card', { session_id: sid, call_id: 'nope', choice: 'create' }), /has no card nope/)
+})
+
+test('action cards: a newer card shows the older one replaced; without the experiment there is nothing to act on', async (t) => {
+  const { cards } = fakeCards()
+  const h = startHost({ actionCards: cards, agents: { get: (id) => ({ id, session: { id } }) } })
+  t.after(h.close); await h.ready
+  const run = await h.call('send', { message: 'two needs', cwd: W })
+  const s = S(run.session_id)
+  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[0].requestId)); h.emit(...s.status('running'))
+  cards.propose(run.session_id, 'call-a', 1, 'create_personalized_page', { slot: 'page' })
+  h.emit(...s.text('one')); h.emit(...s.turnEnd()); h.emit(...s.status('idle'))
+  await h.call('wait', { run_id: run.run_id, timeout_s: 5 })
+  cards.propose(run.session_id, 'call-b', 2, 'enable_official_plugin', { name: 'voice' })
+  const st = await h.call('status', { run_id: run.run_id })
+  assert.deepEqual([st.card.state, st.card.choices], ['replaced', []])
+
+  const bare = startHost({ agents: { get: (id) => ({ id, session: { id } }) } })
+  t.after(bare.close); await bare.ready
+  await assert.rejects(bare.call('card', { session_id: 's1', choice: 'create' }), /Personalized recommendations plugin is off/)
+})

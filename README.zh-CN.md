@@ -258,6 +258,7 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 | `dsh_answer` | 把你对运行中途提问的回答发回去（Harness 的 ask_user_question）：每道题可以填选项编号或选项文字、自由填写，或者跳过；单选题填了文字就以文字为准。运行一提问，`dsh_wait` 和 `wait_command` 就立刻返回，带上题目（`needs_input`、`question`；Harness 模型推荐的选项在 `harness_suggested`），由主 Agent 问你并把你的回答发回去。你也可以直接在 Harness 窗口里回答，谁先答就算谁的 |
 | `dsh_session_activity` | Codex 里经 `dsh_call` 调用。对话此刻在做什么：正在跑的回合、子智能体（任意层级）、后台任务；已归档的对话会带 `archived: true` |
 | `dsh_update_queued` | Codex 里经 `dsh_call` 调用。按 `run_id` 修改还在忙碌对话队列里等待的消息：`edit` 改文字，`remove` 撤回，`steer` 立刻插进正在跑的回合。消息一旦进入对话就改不了了 |
+| `dsh_card` | Codex 里经 `dsh_call` 调用。Harness 打开“个性化推荐”插件后（PTC 模式下没有卡片），回答末尾可能带一张卡片：建议创建一个页面，或建议启用一个内置插件。卡片只显示在 Harness 窗口里，所以 `dsh_wait`、`wait_command` 和 `dsh_status` 会把它作为 `card` 返回（`kind`、`title`、`brief`、`details`、`state`、`choices`），由主 Agent 问你。按你的回答，它做的就是卡片按钮做的事：`create`（用 `slot` 或 `custom_location` 换个位置）、`enable`、`not_now`、`cancel`、`undo` 或 `restore`。创建页面要几分钟，也会用掉不少 token |
 | `dsh_cancel` | 按 `run_id` 或 `session_id` 停掉整个对话的工作：当前回合、子智能体、后台任务。Harness 会同时清掉队列里等待的消息，这些运行记为 `cancelled` |
 | `dsh_rename_session` | Codex 里经 `dsh_call` 调用。给对话改名 |
 | `dsh_rename_workspace` | Codex 里经 `dsh_call` 调用。给工作区改名（只改侧边栏标题，不动文件夹） |

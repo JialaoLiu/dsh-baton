@@ -581,9 +581,16 @@ const WORKTREE_HINT = (trees) => (trees.every((w) => w.changes_in === 'changes')
   : ` The session worked in a new Git worktree (${trees.map((w) => `${w.path}${w.branch ? `, branch ${w.branch}` : ''}`).join('; ')}): its changes are in evidence.worktrees, not evidence.changes, and checks ran in the last one. Merging that branch is the user's call.${trees.some((w) => w.incomplete) ? ' git could not list every change in a worktree marked incomplete: a file missing from its list proves nothing.' : ''}`)
 // A run that completed while a background job of its session still ran (past the host's limit).
 const LEFT_RUNNING_HINT = (left) => ` The run completed while background work it started was still running (left_running: ${left.flatMap((g) => g.labels ?? []).slice(0, 3).join('; ')}): its output is not in final_text. Go on with the reply; only if the task needs that output, look at the session later with dsh_status session_id.`
+// Harness's Personalized recommendations experiment: the reply may end with a card (a page to
+// create, a plugin to enable) that only the Harness window shows, and its text says to click it.
+const CARD_HINT = (card, runId) => {
+  const id = runId ? `run_id "${runId}"` : `call_id "${card.call_id}"`
+  const call = runId ? `{"run_id": "${runId}", "choice": "<choice>"}` : `{"call_id": "${card.call_id}", "choice": "<choice>"}`
+  return ` Harness offered a card below its reply (card: ${card.kind}, "${card.title}"); only the Harness window shows it, and final_text's "click below" means that card. Tell the user in a line or two what it offers (card.brief) and ask. When they answer, act on it for ${id}: dsh_card ${call}, or dsh_call {"name": "dsh_card", "arguments": ${call}} when your tool list lacks dsh_card; choice is one of ${card.choices.join(', ')}. A no ("不用了", "not now") is not_now.${card.kind === 'personalized_page' ? ' create builds a plugin page in Harness in the background, which takes minutes and many tokens; card.details.slot says where it goes (sidebar-left, sidebar-right or page) and the user may pick another (add "slot").' : card.kind === 'official_plugin' ? ' enable turns that Harness plugin on for every session.' : ''} If the user says nothing about it, leave it.`
+}
 export function endedHint(st) {
   const checks = st?.evidence?.checks
-  const shared = (st?.left_running?.length ? LEFT_RUNNING_HINT(st.left_running) : '') + (st?.evidence?.same_folder_runs?.length ? SHARED_HINT(st.evidence.same_folder_runs) : '') + (st?.evidence?.changes?.truncated ? TRUNCATED_HINT : '') + (st?.evidence?.worktrees?.length ? WORKTREE_HINT(st.evidence.worktrees) : '') + (st?.approvals_allowed?.length ? APPROVALS_HINT(st.approvals_allowed) : '')
+  const shared = (st?.card?.state === 'offered' && st.card.choices?.length ? CARD_HINT(st.card, st.run_id) : '') + (st?.left_running?.length ? LEFT_RUNNING_HINT(st.left_running) : '') + (st?.evidence?.same_folder_runs?.length ? SHARED_HINT(st.evidence.same_folder_runs) : '') + (st?.evidence?.changes?.truncated ? TRUNCATED_HINT : '') + (st?.evidence?.worktrees?.length ? WORKTREE_HINT(st.evidence.worktrees) : '') + (st?.approvals_allowed?.length ? APPROVALS_HINT(st.approvals_allowed) : '')
   const hint = !checks?.length ? NO_CHECKS_HINT + shared : ENDED_HINT + (checks.some((c) => !c.passed && MISSING_TOOL.test(c.output_tail ?? '')) ? ENV_HINT : '') + shared
   return st?.goal ? `${goalHint(st.goal, st.session_id)} ${hint}` : hint
 }
@@ -937,6 +944,16 @@ export const api = {
     } catch (error) {
       if (!/Unknown method: answer/.test(error?.message)) throw error
       throw new Error(`The Harness plugin dsh-baton-host ${hostVersion ?? ''} is too old to answer questions; this MCP server is ${VERSION}. Answer in the Harness window, or update the plugin: Plugins → dsh-baton-host → Uninstall, then Add plugin → dsh-baton-host@${VERSION}.`.replace('  ', ' '))
+    }
+  },
+  // Act on the card a run's reply offered, as its button in Harness does.
+  async card(a) {
+    if (!(await useHost())) throw new Error('Acting on a Harness card needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+    try {
+      return await hostCall('card', a)
+    } catch (error) {
+      if (!/Unknown method: card/.test(error?.message)) throw error
+      throw new Error(`The Harness plugin dsh-baton-host ${hostVersion ?? ''} is too old to act on cards; this MCP server is ${VERSION}. Click the card in the Harness window, or update the plugin.`.replace('  ', ' '))
     }
   },
   async list_runs({ limit = 10, session_id } = {}) {
