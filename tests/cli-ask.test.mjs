@@ -115,3 +115,47 @@ test('ask --from dot with no folder goes to the fixed ChatGPT_Dot workspace; oth
     })
   } finally { rm(home) }
 })
+
+test('ask: an approval in the Harness window is not given an answer command that would be refused', async () => {
+  await withHost((req) => req.method === 'send' ? { run_id: 'hrun-u', session_id: 'ses-u', state: 'queued' }
+    : req.method === 'wait' ? { run_id: 'hrun-u', state: 'waiting', session_id: 'ses-u', needs_input: 'harness-ui' } : null, async (run) => {
+    const st = JSON.parse((await run(['ask', '--session', 'ses-u', 'deploy it'])).out)
+    assert.match(st.hint, /in its own window/)
+    assert.doesNotMatch(st.hint, /cli\.mjs" answer/, 'no answer command')
+    assert.match(st.hint, /wait hrun-u/)
+  })
+})
+
+// A run whose session has a Harness goal: the wait goes on with the goal's rounds.
+const GOAL = { phase: 'active', activation: 'armed', rounds_started: 2, max_rounds: 5 }
+const CARD = { call_id: 'c9', kind: 'official_plugin', title: 'Voice', brief: 'b', details: {}, state: 'offered', choices: ['enable', 'not_now'] }
+const goalRun = { run_id: 'hrun-g', state: 'completed', session_id: 'ses-g', final_text: 'stage one', started_at: new Date().toISOString(), goal: GOAL, card: CARD }
+
+test('ask through a goal: a later round\'s question is answered by session, and the run\'s card is kept', async () => {
+  const question = { question_id: 'q1', count: 1, questions: [{ id: 'q1', text: 'Which database?' }] }
+  await withHost((req) => req.method === 'send' ? { run_id: 'hrun-g', session_id: 'ses-g', state: 'queued' }
+    : req.method === 'wait' ? goalRun
+    : req.method === 'follow' ? { session_id: 'ses-g', state: 'needs_input', until: 'goal', goal: GOAL, needs_input: 'answer', question, rounds_since_report: 1, cursor: '1:5' }
+    : req.method === 'answer' ? { session_id: req.params.session_id, accepted: true } : null, async (run, calls) => {
+    const st = JSON.parse((await run(['ask', '--session', 'ses-g', 'go on'])).out)
+    assert.match(st.hint, /answer --session ses-g /, 'by session: the run has ended')
+    assert.doesNotMatch(st.hint, /answer hrun-g/)
+    assert.match(st.hint, /wait hrun-g --until goal --cursor 1:5/, 'then follow the goal on from where it was')
+    assert.deepEqual(st.card, CARD, 'the run\'s card goes with it')
+    const r = await run(['answer', '--session', 'ses-g', '[{"text":"Postgres"}]'])
+    assert.equal(r.code, 0, r.err)
+    assert.deepEqual(calls.find((c) => c.method === 'answer').params, { answers: [{ text: 'Postgres' }], session_id: 'ses-g' })
+  })
+})
+
+test('ask through a goal: a stopped goal is reported as done, not as a run without a reply', async () => {
+  await withHost((req) => req.method === 'send' ? { run_id: 'hrun-g', session_id: 'ses-g', state: 'queued' }
+    : req.method === 'wait' ? goalRun
+    : req.method === 'follow' ? { session_id: 'ses-g', state: 'goal_ended', ended_because: 'complete', until: 'goal', goal: { ...GOAL, phase: 'complete' }, rounds: [{ turn: 3, goal_round: 2, final_text: 'all done' }], cursor: '3:9' } : null, async (run) => {
+    const st = JSON.parse((await run(['ask', '--session', 'ses-g', 'go on'])).out)
+    assert.match(st.hint, /goal stopped \(complete\)/)
+    assert.doesNotMatch(st.hint, /without a reply/)
+    assert.match(st.hint, /ask --session ses-g/)
+  })
+})
+

@@ -117,8 +117,78 @@ export async function hostCall(method, params, options) {
     try {
       return await hostCallAt(endpoints[i], method, params, options)
     } catch (e) {
+      // Refused the pipe (a sandboxed terminal): a call that changes nothing goes through a file.
+      if (['EPERM', 'EACCES'].includes(e?.code) && FILE_METHODS.has(method)) {
+        try { return await hostCallByFile(method, params, options) } catch (f) { if (f.noFileHost) throw e; throw f }
+      }
       if (!e.hostDown || i === endpoints.length - 1) throw e
     }
+  }
+}
+
+// --- calls through a file -------------------------------------------------------
+// For a process that may not open Harness's pipe but may read and write <baton home>
+// (Antigravity's sandboxed terminal on Windows): the call goes in rpc/<id>.req.json; the
+// plugin takes it (rpc/<id>.work, touched while the call runs) and answers in rpc/<id>.res.json.
+// Only ping, status, wait and follow: a waiter in a sandbox follows a run and its Harness goal
+// in the background. A plugin from before 0.6.23 takes no request: noFileHost, and the caller
+// does what it did before (the run record, or dsh_wait).
+const FILE_METHODS = new Set(['ping', 'status', 'wait', 'follow'])
+const FILE_CLAIM_MS = Number(process.env.DSH_BATON_RPC_CLAIM_MS) || 5000
+const FILE_STALE_MS = Number(process.env.DSH_BATON_RPC_STALE_MS) || 20_000
+const exists = (f) => { try { fs.statSync(f); return true } catch { return false } }
+
+async function hostCallByFile(method, params = {}, { timeoutMs = 15000 } = {}) {
+  const dir = path.join(batonHome(), 'rpc')
+  const deadline = timeoutMs ? Date.now() + timeoutMs : Infinity
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  for (let attempt = 0; ; attempt++) {
+    const id = crypto.randomUUID()
+    const req = path.join(dir, `${id}.req.json`), work = path.join(dir, `${id}.work`), res = path.join(dir, `${id}.res.json`)
+    try {
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(`${req}.tmp`, JSON.stringify({ method, params }), { mode: 0o600 })
+      fs.renameSync(`${req}.tmp`, req)
+    } catch (e) {
+      try { fs.rmSync(`${req}.tmp`, { force: true }) } catch { /* not there */ }
+      throw Object.assign(new Error(`dsh-baton may not write ${dir} either (${e.code ?? e.message})`), { noFileHost: true })
+    }
+    const sent = Date.now()
+    let lost = false
+    for (;;) {
+      if (exists(res)) {
+        let reply
+        try { reply = JSON.parse(fs.readFileSync(res, 'utf8')) } catch { await sleep(100); continue } // still being renamed in
+        fs.rmSync(res, { force: true })
+        if (reply.error) throw new Error(String(reply.error))
+        return reply.result
+      }
+      if (exists(req)) {
+        // Nobody took it: no plugin answers files (older than 0.6.23, or Harness closed).
+        if (Date.now() - sent > FILE_CLAIM_MS) {
+          fs.rmSync(req, { force: true })
+          throw Object.assign(new Error('dsh-baton-host took no file request'), { noFileHost: true })
+        }
+      } else if (!exists(work)) {
+        if (exists(res)) continue
+        lost = true // taken, then neither answered nor still at work: the plugin went away
+      } else {
+        let beat = Date.now()
+        try { beat = fs.statSync(work).mtimeMs } catch { /* just finished */ }
+        if (Date.now() - beat > FILE_STALE_MS) lost = true
+      }
+      if (lost) break
+      if (Date.now() > deadline) {
+        const untaken = exists(req)
+        for (const f of [req, res]) fs.rmSync(f, { force: true })
+        if (untaken) throw Object.assign(new Error('dsh-baton-host took no file request'), { noFileHost: true })
+        throw new Error(`dsh-baton-host did not answer ${method} in time`)
+      }
+      await sleep(300)
+    }
+    // The plugin went away mid-call (reloaded or updated): ask again once one answers.
+    if (attempt >= 5 || Date.now() > deadline) throw Object.assign(new Error(`dsh-baton-host went away while answering ${method}`), { hostClosed: true })
+    await sleep(2000)
   }
 }
 
@@ -618,8 +688,10 @@ export function throughGoal(run, f, { budget_ms = 180_000 } = {}) {
   return {
     ...f, run_id: run.run_id,
     ...(final ? (again ? { checks: again, all_checks_passed: again.every((c) => c.passed) } : { checks: run.evidence.checks, checks_from: 'the end of the run\'s own round (no time left to run them again)' }) : {}),
+    // A card the run's own round offered goes with it (it would be lost behind the goal's rounds).
+    ...(run.card ? { card: run.card } : {}),
     // Going on through the run keeps the run's checks for the goal's end.
-    ...(f.hint ? { hint: f.hint.replaceAll(AGAIN, AGAIN.replace('session_id', 'run_id')) } : {}),
+    ...(f.hint ? { hint: f.hint.replaceAll(AGAIN, AGAIN.replace('session_id', 'run_id')) + (run.card?.state === 'offered' && run.card.choices?.length ? CARD_HINT(run.card, run.run_id) : '') } : {}),
   }
 }
 

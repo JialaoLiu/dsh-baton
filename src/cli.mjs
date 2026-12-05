@@ -59,7 +59,7 @@ const USAGE = `Usage: dsh-baton <command> [args]
   activity <session_id>                                   what the session is doing now (turn, sub-agents, jobs)
   cancel <run_id> | --session <id>                        stop the session's turn, sub-agents and jobs
   queued <run_id> edit <message...> | remove | steer      change a message still waiting in Harness's queue
-  answer <run_id> '<answers JSON>'                         answer the questions a run is waiting on
+  answer <run_id> | --session <id> '<answers JSON>'       answer the questions a run (or a session's goal) is waiting on
   runs [--session <id>] [--limit <n>]                     list recent runs`
 
 function parse(argv) {
@@ -105,12 +105,22 @@ const HOMES = { dot: { dir: 'ChatGPT_Dot', title: 'ChatGPT Dot' } }
 function cliHints(v, sender) {
   const { hint: _mcpHint, ...out } = v
   const sid = out.session_id
+  const onGoal = !!out.until // a follow through the session's Harness goal (wait went on after the run)
+  const next = out.follow_command ?? self(`wait ${out.run_id}`)
+  const goOn = self(`ask --session ${sid}${sender ? ` --from ${sender}` : ''} "<next message>"`)
+  const goal = out.goal ? ` (goal: ${out.goal.rounds_started ?? '?'} of ${out.goal.max_rounds ?? '?'} rounds)` : ''
   let hint
-  if (out.state === 'unreachable' || out.harness_down) hint = `Harness did not answer (is it open?). When it is, run: ${self(`wait ${out.run_id}`)}`
-  else if (out.question || out.needs_input) hint = `Harness is asking the user something (question). Ask the user, then answer with ${self(`answer ${out.run_id} '<answers JSON>'`)} and run ${self(`wait ${out.run_id}`)}.`
-  else if (out.timed_out || ['queued', 'running'].includes(out.state)) hint = `Harness is still working. To keep waiting, run: ${self(`wait ${out.run_id}`)}`
-  else if (out.follow_command) hint = `Harness goes on with its goal by itself. To wait for its next report, run follow_command.`
-  else if (out.state === 'completed') hint = `Harness replied: final_text is its answer. Tell the user what it says.${out.card?.state === 'offered' ? ' Harness also offered a card below its reply; the user can answer it in the Harness window.' : ''} To go on in this same Harness conversation, run: ${self(`ask --session ${sid}${sender ? ` --from ${sender}` : ''} "<next message>"`)}`
+  if (out.state === 'unreachable' || out.harness_down) hint = `Harness did not answer (is it open?). When it is, run: ${next}`
+  // An approval (or a question left from before a plugin reload) is answered in the Harness
+  // window only: the answer command would be refused.
+  else if (out.needs_input && !out.question) hint = `Harness waits for the user in its own window (an approval). Tell the user to answer it there, then run: ${next}`
+  // A question of a goal round belongs to the session (the run it came through has ended).
+  else if (out.question) hint = `Harness is asking the user something (question). Ask the user, then answer with ${self(`answer ${onGoal ? `--session ${sid}` : out.run_id} '<answers JSON>'`)} and run: ${next}`
+  else if (out.timed_out || ['queued', 'running', 'following'].includes(out.state)) hint = `Harness is still working${goal}. To keep waiting, run: ${next}`
+  else if (out.state === 'report') hint = `Harness goes on with its goal by itself${goal}: rounds holds what it did since the last report (the latest in full). Tell the user, then run follow_command to wait for the next report.`
+  else if (out.state === 'goal_ended') hint = `The Harness goal stopped (${out.ended_because}${out.goal?.blocked_reason ? `: ${out.goal.blocked_reason.message}` : ''}): rounds holds its replies, the latest in full. Tell the user what it did${['blocked', 'paused'].includes(out.ended_because) ? ', and that it needs them in Harness before it goes on' : ''}. To go on in this Harness conversation, run: ${goOn}`
+  else if (out.state === 'needs_resume' || out.state === 'goal_stalled') hint = `The Harness goal is active but Harness is not going on with it by itself (for example after a restart). Tell the user they can press Continue in Harness.`
+  else if (out.state === 'completed') hint = `Harness replied: final_text is its answer. Tell the user what it says.${out.card?.state === 'offered' ? ' Harness also offered a card below its reply; the user can answer it in the Harness window.' : ''} To go on in this same Harness conversation, run: ${goOn}`
   else hint = `The run ended without a reply (state ${out.state}${out.error ? `: ${out.error}` : ''}). Tell the user; do not send it again unless they ask.`
   // The commands start with a quoted path: PowerShell runs that only after & (Dot, Windows 2026-12-05).
   if (process.platform === 'win32' && hint.includes('"')) hint += ' In PowerShell, put "& " before the command.'
@@ -241,7 +251,7 @@ async function main() {
         // A sandboxed terminal (Antigravity on Windows) may not open Harness's pipe, and the run
         // records do not carry a goal's rounds: dsh_wait, run by the MCP server outside it, can.
         if (!['EPERM', 'EACCES'].includes(e?.code)) throw e
-        print({ session_id: rest[0], state: 'unreachable', hint: `This terminal may not open Harness's pipe (${e.code}), so it cannot follow the goal. Call dsh_wait with session_id ${rest[0]}${flags.cursor ? ` and cursor ${flags.cursor}` : ''} instead, and again while it returns timed_out.` })
+        print({ session_id: rest[0], state: 'unreachable', hint: `This terminal may not open Harness's pipe (${e.code}), and the Harness plugin takes no file requests (it is older than 0.6.23), so it cannot follow the goal. Call dsh_wait with session_id ${rest[0]}${flags.cursor ? ` and cursor ${flags.cursor}` : ''} instead, and again while it returns timed_out; updating the plugin on the Harness Plugins page lets this command follow in the background.` })
         process.exitCode = 1
         return
       }
@@ -259,9 +269,11 @@ async function main() {
     case 'answer':
     {
       // The answers, or { answers } as dsh_answer takes them.
-      if (!rest[0] || /^[[{]/.test(rest[0])) throw new Error(`Usage: dsh-baton answer <run_id> '<answers JSON>'`)
-      const given = JSON.parse(rest.slice(1).join(' '))
-      return print(await core.api.answer({ ...(Array.isArray(given) ? { answers: given } : given), run_id: rest[0] }))
+      // A goal round's question belongs to the session: --session <id> instead of a run_id.
+      const bySession = flags.session
+      if (bySession ? !rest[0] : !rest[0] || /^[[{]/.test(rest[0])) throw new Error(`Usage: dsh-baton answer <run_id> '<answers JSON>', or dsh-baton answer --session <session_id> '<answers JSON>'`)
+      const given = JSON.parse(rest.slice(bySession ? 0 : 1).join(' '))
+      return print(await core.api.answer({ ...(Array.isArray(given) ? { answers: given } : given), ...(bySession ? { session_id: bySession } : { run_id: rest[0] }) }))
     }
     case 'rename':
       return print(await core.api.rename_session({ session_id: rest[0], title: rest.slice(1).join(' ') }))

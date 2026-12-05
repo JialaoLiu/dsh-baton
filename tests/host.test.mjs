@@ -8,6 +8,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
+import { spawn } from 'node:child_process'
 import { apply } from '../host/lib/index.js'
 import { socketEndpoint } from '../host/lib/socket.js'
 
@@ -1620,6 +1621,66 @@ const round = (turn, { round: r, text, tools = [], open = false, at = Date.now()
 ]
 const logged = (h, id, type) => h.emit('session/event', { id }, { type, data: {} })
 
+// The CLI with its socket refused (EACCES, as a sandboxed terminal gets EPERM on Windows) and
+// the given baton home: its calls that change nothing go through <home>/rpc instead.
+const CLI = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'src', 'cli.mjs')
+function refusedCli(home, args, env = {}) {
+  const locked = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-locked-'))
+  fs.chmodSync(locked, 0o000)
+  return new Promise((resolve) => {
+    const t0 = Date.now()
+    const child = spawn(process.execPath, [CLI, ...args], { env: { ...process.env, DSH_BATON_HOME: home, DSH_BATON_SOCKET: path.join(locked, 'host.sock'), DSH_BATON_BACKEND: 'host', ...env } })
+    let out = '', err = ''
+    child.stdout.on('data', (d) => { out += d })
+    child.stderr.on('data', (d) => { err += d })
+    child.on('close', (code) => { fs.chmodSync(locked, 0o700); fs.rmSync(locked, { recursive: true, force: true }); resolve({ code, out, err, ms: Date.now() - t0 }) })
+  })
+}
+const noChmod = process.platform === 'win32' || process.getuid?.() === 0
+
+test('a terminal refused the socket follows a goal through a file to its end, not with dsh_wait', { skip: noChmod }, async (t) => {
+  const runStart = Date.now() - 5000
+  const goal = { s1: goalValue('active') }
+  const log = { s1: [...round(1, { text: 'stage one', at: runStart + 1000 })] }
+  const h = startHost({ goal, log }); t.after(h.close); await h.ready
+  const p = refusedCli(h.home, ['follow', 's1', '--timeout', '20'])
+  await sleep(1500)
+  log.s1.push(...round(2, { round: 1, text: 'all done' }))
+  goal.s1 = goalValue('complete')
+  logged(h, 's1', 'goal/change')
+  const r = await p
+  const st = JSON.parse(r.out)
+  assert.equal(st.state, 'goal_ended', r.out + r.err)
+  assert.equal(st.ended_because, 'complete')
+  assert.equal(st.rounds.at(-1).final_text, 'all done')
+  assert.doesNotMatch(r.out, /dsh_wait/)
+  assert.deepEqual(fs.readdirSync(path.join(h.home, 'rpc')), [], 'request, work and reply files are all gone')
+})
+
+test('through a file the plugin answers only calls that change nothing, and a ping', async (t) => {
+  const h = startHost(); t.after(h.close); await h.ready
+  const dir = path.join(h.home, 'rpc')
+  fs.writeFileSync(path.join(dir, 'abcdefgh-1.req.json'), JSON.stringify({ method: 'send', params: { message: 'hi', cwd: os.tmpdir() } }))
+  let reply = null
+  for (let i = 0; i < 40 && !reply; i++) { await sleep(100); try { reply = JSON.parse(fs.readFileSync(path.join(dir, 'abcdefgh-1.res.json'), 'utf8')) } catch { /* not yet */ } }
+  assert.match(reply?.error ?? '', /Not answered through a file: send/)
+  assert.equal(h.calls.prompt.length, 0, 'nothing was sent')
+  fs.writeFileSync(path.join(dir, 'abcdefgh-2.req.json'), JSON.stringify({ method: 'ping' }))
+  let pong = null
+  for (let i = 0; i < 40 && !pong; i++) { await sleep(100); try { pong = JSON.parse(fs.readFileSync(path.join(dir, 'abcdefgh-2.res.json'), 'utf8')) } catch { /* not yet */ } }
+  assert.equal(pong?.result?.name, 'dsh-baton-host')
+})
+
+test('refused the socket with no plugin taking file requests: follow says so within seconds (as before 0.6.23)', { skip: noChmod }, async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-nohost-'))
+  const r = await refusedCli(home, ['follow', 's1', '--timeout', '20'], { DSH_BATON_RPC_CLAIM_MS: '1000' })
+  const st = JSON.parse(r.out)
+  assert.equal(st.state, 'unreachable', r.out + r.err)
+  assert.ok(r.ms < 8000, `took ${r.ms} ms`)
+  assert.deepEqual(fs.readdirSync(path.join(home, 'rpc')), [], 'the untaken request is withdrawn')
+  fs.rmSync(home, { recursive: true, force: true })
+})
+
 // Harness's goals service as the /goal command uses it: one goal per live agent.
 function fakeGoals() {
   const byAgent = new Map()
@@ -2211,6 +2272,46 @@ test('action cards: a run reports the card its own turn offered, and card acts o
   assert.match(refused.reason, /cannot do that now/)
   await assert.rejects(h.call('card', { session_id: sid, choice: 'build' }), /choice must be one of create, enable, not_now, cancel, undo, restore/)
   await assert.rejects(h.call('card', { session_id: sid, call_id: 'nope', choice: 'create' }), /has no card nope/)
+})
+
+test('action cards: a followup queued behind a turn that offers a card does not take that card; card on a run without one refuses', async (t) => {
+  const { cards, acted } = fakeCards()
+  const h = startHost({ actionCards: cards, agents: { get: (id) => ({ id, session: { id } }) } })
+  t.after(h.close); await h.ready
+  const a = await h.call('send', { message: 'a water log page I keep', cwd: W })
+  const s = S(a.session_id)
+  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[0].requestId)); h.emit(...s.status('running'))
+  // B is queued while A's turn runs; A's turn then offers a card.
+  const b = await h.call('send', { message: 'and run the tests', session_id: a.session_id, mode: 'followup' })
+  cards.propose(a.session_id, 'call-a', 1, 'enable_official_plugin', { name: 'voice' })
+  h.emit(...s.text('Click Enable below')); h.emit(...s.turnEnd())
+  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[1].requestId))
+  h.emit(...s.text('tests pass')); h.emit(...s.turnEnd()); h.emit(...s.status('idle'))
+  const stA = await h.call('wait', { run_id: a.run_id, timeout_s: 5 })
+  const stB = await h.call('wait', { run_id: b.run_id, timeout_s: 5 })
+  assert.equal(stA.card?.call_id, 'call-a')
+  assert.equal('card' in stB, false, 'the card of the turn ahead is not the followup\'s')
+  await assert.rejects(h.call('card', { run_id: b.run_id, choice: 'enable' }), /offered no card/)
+  assert.equal(acted.length, 0, 'nothing was acted on')
+})
+
+test('action cards: a run held open by a background job does not take the card of a turn the user started after it', async (t) => {
+  const { cards } = fakeCards()
+  let busyUntil = Date.now() + 2500
+  const h = startHost({ actionCards: cards, agents: { get: (id) => ({ id, session: { id } }) }, activity: () => (Date.now() < busyUntil ? [{ kind: 'subagent', items: [{ id: 'a', label: 'checker' }] }] : []) })
+  t.after(h.close); await h.ready
+  const run = await h.call('send', { message: 'review it', cwd: W })
+  const s = S(run.session_id)
+  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[0].requestId))
+  h.emit(...s.text('the review')); h.emit(...s.turnEnd()); h.emit(...s.status('idle'))
+  await sleep(300)
+  // The user types a new message in Harness; that turn offers a card.
+  h.emit(...s.turnStart()); h.emit(...['session/event', { id: run.session_id }, { type: 'user/message', data: { source: { kind: 'user' } } }])
+  cards.propose(run.session_id, 'call-user', 2, 'enable_official_plugin', { name: 'voice' })
+  h.emit(...s.text('Click Enable below')); h.emit(...s.turnEnd()); h.emit(...s.status('idle'))
+  const done = await h.call('wait', { run_id: run.run_id, timeout_s: 10 })
+  assert.equal(done.state, 'completed')
+  assert.equal('card' in done, false, 'the user\'s own turn\'s card is not the run\'s')
 })
 
 test('action cards: a newer card shows the older one replaced; without the experiment there is nothing to act on', async (t) => {

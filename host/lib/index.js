@@ -526,13 +526,19 @@ export function apply(ctx) {
         let closed = false
         for (const prev of active) {
           if (prev !== run && prev.sawPrompt && prev.turnEnd && !prev.outputClosed) {
-            Object.assign(prev, { outputClosed: true, supersededBy: run?.id ?? (data.source.kind === 'goal' ? 'goal' : 'user') })
+            // The cards so far are the last that can be its own: a later turn's card is not.
+            Object.assign(prev, { outputClosed: true, supersededBy: run?.id ?? (data.source.kind === 'goal' ? 'goal' : 'user'), cardsUntil: cardIds(prev.sessionId) })
             closed = true
           }
         }
         if (closed) scheduleQuietCheck(session.id, 0)
       }
-      if (run) { Object.assign(run, { sawPrompt: true, state: 'running' }); persist(run) }
+      if (run) {
+        // The cards so far again, now that its message is in: a followup queued behind another
+        // turn would otherwise take that turn's card for its own.
+        Object.assign(run, { sawPrompt: true, state: 'running', cardsBefore: cardIds(run.sessionId) ?? run.cardsBefore })
+        persist(run)
+      }
       return
     }
     const receivers = outputReceiversFor(session.id)
@@ -1728,7 +1734,9 @@ export function apply(ctx) {
     const view = cardView(run.sessionId)
     if (!view) return null
     const before = new Set(run.cardsBefore ?? [])
-    const mine = Object.values(view.proposals).filter((p) => !before.has(p.callId)).sort((a, b) => b.turn - a.turn)[0]
+    // A run still open (background work) after a later turn began: only cards from before that turn.
+    const until = run.cardsUntil ? new Set(run.cardsUntil) : null
+    const mine = Object.values(view.proposals).filter((p) => !before.has(p.callId) && (!until || until.has(p.callId))).sort((a, b) => b.turn - a.turn)[0]
     return mine ? publicCard(view, mine.callId) : null
   }
   // A run's card as it stands now (the user may have clicked it in Harness meanwhile).
@@ -1755,6 +1763,9 @@ export function apply(ctx) {
     const agent = await liveAgent(sessionId)
     if (!agent) throw new Error(`Session ${sessionId} cannot be opened in Harness right now.`)
     const view = cardsService.view(agent.session)
+    // A run names its own card only: one that offered none must not act on another turn's card
+    // (one the user was never asked about). The newest card is taken for a session_id alone.
+    if (run && !call_id && !run.card) throw new Error(`Run ${run.id} offered no card, so there is nothing to act on for it.`)
     const id = call_id ?? run?.card?.call_id ?? Object.values(view.proposals).sort((a, b) => b.turn - a.turn)[0]?.callId
     const proposal = id ? view.proposals[id] : null
     if (!proposal) throw new Error(`Session ${sessionId} has no card${call_id ? ` ${call_id}` : ''}.`)
@@ -2160,6 +2171,90 @@ export function apply(ctx) {
   }
 
 
+  // --- file requests: for a client that may not open the socket ----------------
+  // A sandboxed terminal (Antigravity on Windows) can be refused the pipe (EPERM) yet still
+  // read and write files in <baton home>. It leaves <id>.req.json in <baton home>/rpc; this
+  // host takes it (rename to .work, so one host answers it once), runs it and writes
+  // <id>.res.json. Only calls that change nothing: a waiter in a sandbox then follows a goal
+  // in the background instead of falling back to dsh_wait calls (170 s each in Antigravity).
+
+  const rpc = { dir: path.join(batonHome(), 'rpc'), watcher: null, timer: null, enabled: false }
+  const RPC_METHODS = new Set(['ping', 'status', 'wait', 'follow'])
+  const RPC_REQ = /^([\w-]{8,64})\.req\.json$/
+  // A request older than this was left by a client that has gone; a reply nobody took, too.
+  const RPC_STALE_MS = 10 * 60_000
+  const RPC_REPLY_KEEP_MS = 60 * 60_000
+  const RPC_BEAT_MS = Number(process.env.DSH_BATON_RPC_BEAT_MS) || 5000
+
+  function writeRpcReply(id, reply) {
+    const file = path.join(rpc.dir, `${id}.res.json`)
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(reply), { mode: 0o600 })
+    fs.renameSync(`${file}.tmp`, file)
+  }
+
+  async function answerRpc(id) {
+    const work = path.join(rpc.dir, `${id}.work`)
+    let req
+    try {
+      fs.renameSync(path.join(rpc.dir, `${id}.req.json`), work)
+    } catch { return } // taken by another scan, or withdrawn by the client
+    // The .work file stays while the call runs, touched every few seconds: a client that sees
+    // it go stale (this host went away mid-call) sends the request again.
+    const beat = setInterval(() => { try { const t = new Date(); fs.utimesSync(work, t, t) } catch { /* gone */ } }, RPC_BEAT_MS)
+    beat.unref?.()
+    try {
+      try { req = JSON.parse(fs.readFileSync(work, 'utf8')) } catch { req = null }
+      let reply
+      try {
+        if (!req || typeof req !== 'object' || !RPC_METHODS.has(req.method)) throw new Error(`Not answered through a file: ${req?.method}`)
+        reply = { result: await methods[req.method](req.params ?? {}) }
+      } catch (error) {
+        reply = { error: String(error?.message ?? error) }
+      }
+      // Also when the plugin is going away: wait and follow come back early then, and their
+      // answer says so (the client waits again).
+      writeRpcReply(id, reply)
+    } catch (error) { logError('file request', error) } finally {
+      clearInterval(beat)
+      fs.rmSync(work, { force: true })
+    }
+  }
+
+  function scanRpc() {
+    if (!rpc.enabled) return
+    let names
+    try { names = fs.readdirSync(rpc.dir) } catch { return }
+    const now = Date.now()
+    for (const n of names) {
+      const m = RPC_REQ.exec(n)
+      const file = path.join(rpc.dir, n)
+      let age = 0
+      try { age = now - fs.statSync(file).mtimeMs } catch { continue }
+      if (m) {
+        if (age > RPC_STALE_MS) fs.rmSync(file, { force: true })
+        else answerRpc(m[1])
+      } else if (n.endsWith('.res.json') && age > RPC_REPLY_KEEP_MS) fs.rmSync(file, { force: true })
+    }
+  }
+
+  function enableRpc() {
+    fs.mkdirSync(rpc.dir, { recursive: true, mode: 0o700 })
+    if (!IS_WIN) fs.chmodSync(rpc.dir, 0o700)
+    rpc.enabled = true
+    try { rpc.watcher = fs.watch(rpc.dir, guard('file requests', scanRpc)) } catch { rpc.watcher = null }
+    // fs.watch can miss events (network drives, some Windows setups): scan every second too.
+    rpc.timer = setInterval(guard('file requests', scanRpc), 1000)
+    rpc.timer.unref?.()
+    scanRpc()
+  }
+
+  function stopRpc() {
+    rpc.enabled = false
+    try { rpc.watcher?.close() } catch { /* closed */ }
+    clearInterval(rpc.timer)
+    rpc.watcher = rpc.timer = null
+  }
+
   // --- hand-over defaults route -----------------------------------------------
   // GET /dsh-baton/handover: the saved defaults and Harness's model list, for the plugin page.
   // POST (JSON): save new ones. Only the plugin page itself may save. Its request carries the
@@ -2299,6 +2394,7 @@ export function apply(ctx) {
     claimSocket(sock).then(() => {
       if (disposed) return
       try { enableStore() } catch (error) { logError('run store', error) }
+      try { enableRpc() } catch (error) { logError('file requests', error) }
       server = net.createServer(serve)
       server.on('error', (error) => ctx.logger?.error?.(`dsh-baton-host socket error: ${error.message}`))
       server.listen(sock, () => {
@@ -2310,6 +2406,7 @@ export function apply(ctx) {
       disposed = true
       if (store.enabled) { try { flushRuns() } catch (error) { logError('persist runs', error) } }
       store.enabled = false
+      stopRpc()
       stopping = true
       // Release callers blocked in wait() and close open connections, so an
       // unloaded or reloaded plugin leaves no timers or sockets behind.
