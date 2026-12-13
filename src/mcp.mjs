@@ -99,13 +99,19 @@ const NO_POLL = 'While waiting, do not check how the run is going: no dsh_status
 const INSTRUCTIONS = 'Hands tasks to a local DeepSeek Harness and brings the results back: start with dsh_send.'
 const ARCHIVED = 'Sessions not in dsh_list_sessions are archived or gone: do not look for them on disk.'
 // A shell command that blocks until a run ends and prints its reply. Run in the
-// background by a client that wakes the model when the command exits (Claude Code),
-// it waits without spending any turns. Plain "<node>" "<cli>" wait <id> form: it runs
-// in POSIX shells and in Git Bash, which Claude Code uses on Windows too. Registered on
-// Harness's own binary (no Node.js installed), the command keeps it in Node mode.
+// background by a client that wakes the model when the command exits (Claude Code,
+// Antigravity), it waits without spending any turns. Plain "<node>" "<cli>" wait <id>
+// form runs in POSIX shells and in Git Bash, which Claude Code uses on Windows too.
+// Antigravity on Windows runs PowerShell, where a leading quoted path needs `& ` and
+// env assignments use `$env:VAR='val'; `. Registered on Harness's own binary (no Node.js
+// installed), the command keeps it in Node mode.
 const quote = (p) => `"${p}"`
 const nodeMode = process.versions.electron ? 'ELECTRON_RUN_AS_NODE=1 ' : ''
-const cliCommand = (args) => `${nodeMode}${quote(stableNodePath())} ${quote(path.join(core.ROOT, 'src', 'cli.mjs'))} ${args}`
+const psNodeMode = process.versions.electron ? "$env:ELECTRON_RUN_AS_NODE='1'; " : ''
+const cliCommand = (args) => {
+  const cmd = `${quote(stableNodePath())} ${quote(path.join(core.ROOT, 'src', 'cli.mjs'))} ${args}`
+  return process.platform === 'win32' && isAntigravity() ? `${psNodeMode}& ${cmd}` : `${nodeMode}${cmd}`
+}
 const waitCommand = (runId) => (/^[\w.-]+$/.test(runId ?? '') ? cliCommand(`wait ${runId}`) : undefined)
 // The same for following a session's goal: it ends at the next report.
 // The same wait again from a cursor, for a run whose wait follows its goal (its checks run again at the end).
