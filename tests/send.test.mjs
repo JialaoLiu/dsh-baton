@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
-import { spawn } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { within, antigravityConversationCwd } from '../src/folder.mjs'
 
@@ -140,7 +140,7 @@ test('Antigravity folder lookup: a damaged database or an unknown id gives undef
 test('Claude Code is told to wait in the background only; the Claude desktop chat keeps the choice', async () => {
   const project = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-ccproj-')))
   const cc = await sendFrom({ clientName: 'claude-code', cwd: project, args: { message: 'hi' } })
-  assert.match(cc.reply.wait_command, / wait hrun-1$/)
+  assert.match(cc.reply.wait_command, /^"[^"]+" "[^"]+cli\.mjs" wait hrun-1$/)
   assert.match(cc.reply.hint, /^Run started\. Run wait_command now with Bash run_in_background: true/)
   assert.match(cc.reply.hint, /Do not call dsh_wait for it\. Several runs: one background wait_command each, never one dsh_wait for all/)
   assert.doesNotMatch(cc.reply.hint, /Otherwise call dsh_wait/)
@@ -162,8 +162,18 @@ test('Antigravity: no cwd means the conversation\'s project folder; without a pr
     assert.equal(inProject.host.cwd, project)
     assert.equal(inProject.host.sender, 'antigravity')
     // Antigravity wakes the model when a background command exits: it is told to wait that way,
-    // on Windows too (where the command falls back to the run record if the pipe is refused).
-    assert.match(inProject.reply.wait_command, / wait hrun-1$/)
+    // on Windows too (where its terminal is PowerShell, so a quoted executable needs `& `, and
+    // the command falls back to the run record if the pipe is refused).
+    if (process.platform === 'win32') {
+      assert.match(inProject.reply.wait_command, /^& "[^"]+" "[^"]+cli\.mjs" wait hrun-1$/)
+      const errors = execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        '$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:DSH_TEST_CMD, [ref]$t, [ref]$e); Write-Output $e.Count',
+      ], { env: { ...process.env, DSH_TEST_CMD: inProject.reply.wait_command }, encoding: 'utf8', windowsHide: true }).trim()
+      assert.equal(errors, '0', `wait_command must parse cleanly in Windows PowerShell: ${inProject.reply.wait_command}`)
+    } else {
+      assert.match(inProject.reply.wait_command, /^"[^"]+" "[^"]+cli\.mjs" wait hrun-1$/)
+    }
     assert.match(inProject.reply.hint, /^Run started\. Run wait_command now as a background terminal command and end your turn: Antigravity wakes you when it exits/)
     assert.match(inProject.reply.hint, /Do not call dsh_wait for it\./)
     // A sub-agent's conversation has no row of its own: its root conversation's folder.
