@@ -439,7 +439,7 @@ export function apply(ctx) {
   // Per-session turn state: whether the current turn has produced assistant
   // output yet. A user message before any output opens the turn (a queued
   // followup, or someone typing in the Harness UI); one after it is a steer.
-  const turns = new Map() // sessionId -> { hasOutput }
+  const turns = new Map() // sessionId -> { turn, hasOutput }
 
   // An approval asked inside a tool call (the run_code of Harness's PTC mode, for one) leaves the
   // agent "running", so its status never says "waiting". The session log's approval/asked and
@@ -481,7 +481,7 @@ export function apply(ctx) {
     // decision never came is not left to hold the session's waiting state.
     if (event.type === 'turn/end' && openApprovals.has(session.id)) { openApprovals.delete(session.id); onApproval(session.id, 'approval/decided', { id: null }) }
     // Turn state is kept only for a turn in progress and dropped at its end.
-    if (event.type === 'turn/start') turns.set(session.id, { hasOutput: false })
+    if (event.type === 'turn/start') turns.set(session.id, { turn: data.turn, hasOutput: false })
     else if (event.type === 'assistant/message' && turns.has(session.id)) turns.get(session.id).hasOutput = true
     // A run settled as removed from the queue whose message reaches the conversation
     // after all (the removal check guessed wrong) is taken up again.
@@ -493,12 +493,21 @@ export function apply(ctx) {
       }
     }
     const active = activeRunsFor(session.id)
-    if (event.type === 'turn/end' && !active.some((r) => r.sawPrompt)) turns.delete(session.id)
+    if (event.type === 'turn/end') {
+      const turn = data.turn ?? turns.get(session.id)?.turn
+      turns.delete(session.id)
+      checkEndedClaims(session.id, active, turn)
+    }
     if (!active.length) return
-    // Something left Harness's queue: a queued run may have been removed (session stopped,
-    // or Remove in the Harness UI) rather than started. Checked once the dust settles.
-    if (event.type === 'agent/inbox/spliced' && data.removedCount > 0 && active.some((r) => !r.sawPrompt)) {
-      scheduleQueueCheck(session.id)
+    if (event.type === 'turn/start') {
+      // Older builds can splice the first message out just before turn/start.
+      for (const run of active) {
+        const claim = claims.get(run)
+        if (claim && !claim.ended) claim.turn ??= data.turn
+      }
+    }
+    if (event.type === 'agent/inbox/spliced' && !exactInbox.has(session.id)) {
+      guard('queue splice', onSplice)(session.id, active, data)
       return
     }
     if (event.type === 'user/message') {
@@ -534,6 +543,7 @@ export function apply(ctx) {
         if (closed) scheduleQuietCheck(session.id, 0)
       }
       if (run) {
+        claims.delete(run)
         // The cards so far again, now that its message is in: a followup queued behind another
         // turn would otherwise take that turn's card for its own.
         Object.assign(run, { sawPrompt: true, state: 'running', cardsBefore: cardIds(run.sessionId) ?? run.cardsBefore })
@@ -568,7 +578,6 @@ export function apply(ctx) {
       }
       if (reason?.kind && reason.kind !== 'completed') for (const run of receivers) settle(run, 'failed')
       else scheduleQuietCheck(session.id, 1000)
-      turns.delete(session.id)
     }
   }))
 
@@ -701,7 +710,10 @@ export function apply(ctx) {
   // so a run finds its own message there.
 
   const QUEUE_UNSUPPORTED = 'This DeepSeek Harness version cannot change queued messages: its session controller has no projections/updateQueue.'
-  const queueTimers = new Map() // sessionId -> timeout
+  const queueTimers = new Set()
+  const exactInbox = new Set() // sessions emitting per-message events
+  const slots = new WeakMap() // observed queue positions on splice-only builds
+  const claims = new WeakMap() // run -> the splice or exact claim owning its prompt
   const QUEUE_RECHECK_MS = Number(process.env.DSH_BATON_QUEUE_RECHECK_MS) || 2000
 
   // Messages still pending in a session's inbox, or null when this Harness cannot say.
@@ -714,18 +726,114 @@ export function apply(ctx) {
     return [...(inbox['next-turn'] ?? []), ...(inbox['next-step'] ?? [])]
   }
 
-  // Settle the runs whose message left the inbox without reaching the conversation:
-  // Harness drops the queue when a session is stopped, and the Harness UI can remove one.
-  // A message taken into the conversation also leaves the inbox, and its user/message
-  // event can trail behind (edited messages, a busy disk), so a run counts as removed
-  // only when it is still missing from both the inbox and the log a moment later.
-  async function reconcileQueue(sessionId) {
-    let gone = await missingFromQueue(sessionId, activeRunsFor(sessionId).filter((r) => r.admitted && !r.sawPrompt))
+  // These events can precede the resolution of prompt(). The run and requestId
+  // already exist. Only user/message makes it a receiver, after compaction (#4).
+  for (const type of ['agent/inbox/claimed', 'agent/inbox/discarded']) {
+    ctx.on(type, guard(type, ({ agent, message, turn }) => {
+      const id = agent.id
+      exactInbox.add(id)
+      const run = activeRunsFor(id).find((r) => !r.sawPrompt && r.requestId === message.source?.rpcId)
+      if (!run) return
+      if (type === 'agent/inbox/claimed') {
+        claims.set(run, { turn, exact: true })
+        pushEvent(run, { type: 'queue_claimed', turn })
+      } else {
+        // Both edit and steer discard the original before re-enqueuing its rpcId.
+        claims.delete(run)
+        scheduleQueueCheck(id, [run], (r) => !claims.has(r))
+      }
+    }))
+  }
+
+  async function onSplice(id, active, { target, start, removedCount = 0, inserted = [], outcome }) {
+    // A splice names the inserted messages but only gives offsets for removals.
+    // Track observed inserts, including edits, before another splice shifts them.
+    const waiting = active.filter((run) => {
+      if (run.sawPrompt) return false
+      const index = inserted.findIndex((m) => m.source?.rpcId === run.requestId)
+      if (index >= 0) {
+        slots.set(run, { target, index: start + index })
+        claims.delete(run)
+        return false
+      }
+      const slot = slots.get(run)
+      // The insert may predate the plugin. Narrow those candidates by rpcId below.
+      if (slot === undefined) return removedCount > 0 && !claims.get(run)?.confirmed
+      if (!slot || slot.target !== target || slot.index < start) return false
+      if (slot.index >= start + removedCount) {
+        slot.index += inserted.length - removedCount
+        return false
+      }
+      slots.set(run, null)
+      return true
+    })
+    if (!waiting.length) return
+    if (outcome === 'canceled') {
+      scheduleQueueCheck(id, waiting, (r) => !exactInbox.has(id) && !slots.get(r) && !claims.has(r))
+      return
+    }
+    // Reserve the candidates synchronously. A turn can end or another splice
+    // can supersede this one while the inbox projection is in flight.
+    const claim = { turn: turns.get(id)?.turn }
+    for (const run of waiting) claims.set(run, claim)
+    // Exact notifications follow the splice in the same dispatch.
+    const pending = await (waiting.some((r) => !slots.has(r)) ? pendingMessages(id) : [])
+    if (exactInbox.has(id)) return
+    const ids = new Set(pending?.map((m) => m.source?.rpcId))
+    const taken = []
+    for (const run of waiting) {
+      if (claims.get(run) !== claim || !isActive(run) || run.sawPrompt) continue
+      if (!slots.has(run) && (pending === null || ids.has(run.requestId))) claims.delete(run)
+      else {
+        taken.push(run)
+        pushEvent(run, { type: 'queue_claimed', turn: claim.turn })
+      }
+    }
+    claim.confirmed = true
+    // A stop on older builds can also empty the inbox after the last turn/end.
+    if (taken.length && !turns.has(id) && !claim.ended) {
+      scheduleQueueCheck(id, taken, (r) => claims.get(r) === claim && !exactInbox.has(id) && !turns.has(id), true)
+    }
+  }
+
+  function checkEndedClaims(id, active, turn) {
+    const ended = new Map()
+    for (const run of active) {
+      const claim = claims.get(run)
+      if (!claim || run.sawPrompt || (!claim.exact && exactInbox.has(id))) continue
+      if (turn == null || claim.turn == null || claim.turn === turn) claim.ended = true
+      if (claim.ended) ended.set(run, claim)
+    }
+    if (ended.size) scheduleQueueCheck(id, [...ended.keys()], (r) => {
+      const claim = ended.get(r)
+      return claims.get(r) === claim && (claim.exact || !exactInbox.has(id))
+    }, true)
+  }
+
+  function scheduleQueueCheck(id, waiting, eligible, idleOnly = false) {
+    const timer = setTimeout(guard('queue check', () => {
+      queueTimers.delete(timer)
+      return reconcileQueue(id, waiting, eligible, idleOnly)
+    }), 1500)
+    queueTimers.add(timer)
+  }
+
+  // Keep the original candidates and recheck ownership after every async read.
+  // A stop checks all outstanding prompts, including those already claimed.
+  async function reconcileQueue(id, waiting, eligible, idleOnly = false) {
+    const pick = (r) => isActive(r) && !r.sawPrompt && eligible(r)
+    let gone = await missingFromQueue(id, waiting.filter(pick))
     if (!gone.length) return []
     await new Promise((resolve) => setTimeout(resolve, QUEUE_RECHECK_MS))
-    gone = await missingFromQueue(sessionId, gone.filter((r) => isActive(r) && !r.sawPrompt))
-    for (const run of gone) settle(run, 'cancelled', { error: 'Removed from the Harness queue before it ran.', removedFromQueue: true })
-    return gone.map((r) => r.id)
+    gone = await missingFromQueue(id, gone.filter(pick))
+    if (idleOnly && gone.length) {
+      if (turns.has(id)) return [] // checked again at the next turn/end
+      const items = await sessionActivity(id)
+      if (items.some((g) => g.kind === 'turn') || turns.has(id)) return []
+    }
+    const removed = gone.filter(pick)
+    for (const run of removed) settle(run, 'cancelled', { error: 'Removed from the Harness queue before it ran.', removedFromQueue: true })
+    return removed.map((r) => r.id)
   }
 
   // Of these runs, the ones whose message is neither pending in the inbox nor in the
@@ -743,12 +851,7 @@ export function apply(ctx) {
     return gone.filter((r) => !delivered.has(r.requestId) && !r.sawPrompt)
   }
 
-  function scheduleQueueCheck(sessionId) {
-    clearTimeout(queueTimers.get(sessionId))
-    queueTimers.set(sessionId, setTimeout(guard('queue check', () => { queueTimers.delete(sessionId); return reconcileQueue(sessionId) }), 1500))
-  }
-
-  ctx.effect(() => () => { for (const t of queueTimers.values()) clearTimeout(t) }, 'dsh-baton-host queue timers')
+  ctx.effect(() => () => { for (const t of queueTimers) clearTimeout(t) }, 'dsh-baton-host queue timers')
 
   // Change a relayed message that is still waiting in Harness's queue: edit its text,
   // remove it, or move it into the running turn as a steer.
@@ -2075,7 +2178,7 @@ export function apply(ctx) {
       if (!still.busy) break
     }
     // Stopping a session also empties Harness's queue: the runs waiting there are over.
-    const removed = await reconcileQueue(sessionId).catch((error) => { logError('queue check', error); return [] })
+    const removed = await reconcileQueue(sessionId, activeRunsFor(sessionId), () => true).catch((error) => { logError('queue check', error); return [] })
     // The named run never reached the conversation (still queued, or sent to a session
     // that will not run it): settle it too, so nothing waits on it forever.
     if (run && isActive(run) && !run.sawPrompt) settle(run, 'cancelled')

@@ -37,6 +37,20 @@ function startHost({ activity = () => [], sessions = [], workspaces = [], archiv
   // Harness's inbox per session, as its projections report it (queue: true turns it on).
   const inbox = {}
   const pending = (id) => (inbox[id] ??= { 'next-turn': [], 'next-step': [] })
+  const splice = (id, target, start, removedCount, inserted = [], outcome) => {
+    const removed = pending(id)[target].splice(start, removedCount, ...inserted)
+    const data = { target, start, removedCount, inserted, ...(outcome && { outcome }) }
+    emit('session/event', { id }, { type: 'agent/inbox/spliced', data })
+    if (queue === 'exact' && outcome === 'canceled') {
+      for (const message of removed) emit('agent/inbox/discarded', { agent: { id }, message })
+    }
+    return removed
+  }
+  const claim = (id, turn, target = 'next-turn') => {
+    const [message] = splice(id, target, 0, 1)
+    if (queue === 'exact') emit('agent/inbox/claimed', { agent: { id }, message, turn })
+    return message.source.rpcId
+  }
   const ws = workspaces.map((w) => ({ sessionIds: [], ...w, setTitle: async function (t) { this.title = t } }))
   const ctx = {
     on: (ev, fn) => (handlers[ev] ??= []).push(fn),
@@ -59,7 +73,10 @@ function startHost({ activity = () => [], sessions = [], workspaces = [], archiv
         ws.push(w)
         return w
       },
-      stopSessionActivity: async (sessionId) => { calls.stop.push(sessionId); if (queue) pending(sessionId)['next-turn'] = [] },
+      stopSessionActivity: async (sessionId) => {
+        calls.stop.push(sessionId)
+        if (queue) inbox[sessionId] = { 'next-turn': [], 'next-step': [] }
+      },
     },
     sessionController: {
       // DSHB_TEST_PAGED=1 stands in for Harness 0.2.2: no inspect, only paged history (two events
@@ -83,7 +100,11 @@ function startHost({ activity = () => [], sessions = [], workspaces = [], archiv
       prompt: async (r) => {
         calls.prompt.push(r)
         if (promptGate) await promptGate
-        if (queue) pending(r.sessionId)[r.mode === 'steer' ? 'next-step' : 'next-turn'].push({ id: `m${calls.prompt.length}`, content: r.content, source: { kind: 'user', rpcId: r.requestId } })
+        if (queue) {
+          const target = r.mode === 'steer' ? 'next-step' : 'next-turn'
+          const item = { id: `m${calls.prompt.length}`, content: r.content, source: { kind: 'user', rpcId: r.requestId } }
+          splice(r.sessionId, target, pending(r.sessionId)[target].length, 0, [item])
+        }
         return { accepted: true }
       },
       // Harness's wire view of the goal projection: the current goal itself, or null.
@@ -96,8 +117,9 @@ function startHost({ activity = () => [], sessions = [], workspaces = [], archiv
           const list = box['next-turn']
           const i = list.findIndex((m) => m.id === r.itemId)
           if (i < 0) throw Object.assign(new Error('queued item is no longer pending'), { code: 'session/queue-item-not-found' })
-          if (r.action.kind === 'edit') list[i] = { ...list[i], content: r.action.content }
-          else list.splice(i, 1)
+          const inserted = r.action.kind === 'edit' ? [{ ...list[i], content: r.action.content }] : []
+          const [item] = splice(r.sessionId, 'next-turn', i, 1, inserted, 'canceled')
+          if (r.action.kind === 'steer') splice(r.sessionId, 'next-step', box['next-step'].length, 0, [item])
           return { accepted: true }
         },
       } : {}),
@@ -137,16 +159,16 @@ function startHost({ activity = () => [], sessions = [], workspaces = [], archiv
   const close = () => { disposers.forEach((d) => d?.()); fs.rmSync(dir, { recursive: true, force: true }) }
   // Harness asking for an approval: the approval/request waterfall, the Harness UI as `next`.
   const approve = (sessionId, toolName = 'bash', ui = async () => 'rejected', reason = 'write outside the workspace') => handlers['approval/request'][0]({ agent: { id: sessionId }, toolName, reason }, () => ui())
-  return { ctx, emit, ask, approve, call, calls, ready, close, ws, logs, sock, inbox: pending, home: homeDir }
+  return { ctx, emit, ask, approve, call, calls, ready, close, ws, logs, sock, inbox: pending, splice, claim, home: homeDir }
 }
 
 // Harness event helpers for one session.
 const S = (id) => ({
   userMessage: (rpcId) => ['session/event', { id }, { type: 'user/message', data: { source: { kind: 'user', rpcId } } }],
-  turnStart: () => ['session/event', { id }, { type: 'turn/start', data: {} }],
+  turnStart: (turn) => ['session/event', { id }, { type: 'turn/start', data: { turn } }],
   text: (text) => ['session/event', { id }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }],
   tool: (name) => ['session/event', { id }, { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', name }] } } }],
-  turnEnd: (kind = 'completed') => ['session/event', { id }, { type: 'turn/end', data: { reason: { kind } } }],
+  turnEnd: (kind = 'completed', turn) => ['session/event', { id }, { type: 'turn/end', data: { turn, reason: { kind } } }],
   status: (status) => ['agent/status', { agent: { id }, status }],
 })
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -851,7 +873,7 @@ test('update_queued edits, steers and removes a queued message', async (t) => {
   const h = startHost({ queue: true }); t.after(h.close); await h.ready
   const s = S('s1')
   const first = await h.call('send', { session_id: 's1', message: 'long task' })
-  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[0].requestId)); h.inbox('s1')['next-turn'].shift()
+  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.claim('s1', 1)))
   const a = await h.call('send', { session_id: 's1', message: 'wrong' })
   const b = await h.call('send', { session_id: 's1', message: 'drop me' })
   const edited = await h.call('update_queued', { run_id: a.run_id, action: 'edit', message: 'right' })
@@ -864,7 +886,7 @@ test('update_queued edits, steers and removes a queued message', async (t) => {
   const steered = await h.call('update_queued', { run_id: a.run_id, action: 'steer' })
   assert.equal(steered.action, 'steer')
   // The steer lands in the running turn: it joins the first run instead of closing it.
-  h.emit(...s.userMessage(h.calls.prompt[1].requestId))
+  h.emit(...s.userMessage(h.claim('s1', 1, 'next-step')))
   h.emit(...s.text('done')); h.emit(...s.turnEnd()); h.emit(...s.status('idle'))
   const [x, y] = await Promise.all([first, a].map((r) => h.call('wait', { run_id: r.run_id, timeout_s: 5 })))
   assert.deepEqual([x.final_text, y.final_text, x.superseded_by], ['done', 'done', undefined])
@@ -883,54 +905,176 @@ test('update_queued says so when this Harness cannot change its queue', async (t
   await assert.rejects(h.call('update_queued', { run_id: r.run_id, action: 'remove' }), /cannot change queued messages/)
 })
 
-test('cancel reports the queued runs Harness dropped as cancelled', async (t) => {
-  const h = startHost({ queue: true }); t.after(h.close); await h.ready
-  const s = S('s1')
-  const run = await h.call('send', { session_id: 's1', message: 'x' })
-  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[0].requestId)); h.inbox('s1')['next-turn'].shift()
-  const queued = await h.call('send', { session_id: 's1', message: 'later' })
-  const r = await h.call('cancel', { run_id: run.run_id })
-  assert.deepEqual(r.removed_from_queue, [queued.run_id])
-  assert.deepEqual(r.queued_runs, [])
-  assert.equal((await h.call('wait', { run_id: queued.run_id, timeout_s: 1 })).state, 'cancelled')
-})
+for (const queue of ['exact', 'legacy']) {
+  const scenario = (name, fn) => test(`inbox (${queue}): ${name}`, async (t) => {
+    const h = startHost({ queue })
+    t.after(h.close)
+    await h.ready
+    const send = async (message) => (await h.call('send', { session_id: 's1', message })).run_id
+    const wait = (run_id, timeout_s = 4) => h.call('wait', { run_id, timeout_s })
+    await fn(h, S('s1'), send, wait)
+  })
 
-test('a queued message removed in the Harness UI ends its run; one that started does not', async (t) => {
-  const h = startHost({ queue: true }); t.after(h.close); await h.ready
-  const s = S('s1')
-  await h.call('send', { session_id: 's1', message: 'x' })
-  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[0].requestId)); h.inbox('s1')['next-turn'].shift()
-  const gone = await h.call('send', { session_id: 's1', message: 'removed in the UI' })
-  const kept = await h.call('send', { session_id: 's1', message: 'still queued' })
-  h.inbox('s1')['next-turn'].shift()
-  h.emit('session/event', { id: 's1' }, { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } })
-  assert.equal((await h.call('wait', { run_id: gone.run_id, timeout_s: 4 })).state, 'cancelled')
-  assert.equal((await h.call('status', { run_id: kept.run_id })).state, 'queued')
-  // Should its message reach the conversation after all, the run is taken up again.
-  h.emit(...s.userMessage(h.calls.prompt[1].requestId))
-  assert.equal((await h.call('status', { run_id: gone.run_id })).state, 'running')
-})
+  scenario('#4: compaction, user message, question, answer and completion', async (h, s, send, wait) => {
+    h.emit(...s.turnStart(1))
+    const id = await send('ask me')
+    h.emit(...s.turnEnd('completed', 1))
+    // The Windows trace has the splice just before turn/start.
+    if (queue === 'exact') h.emit(...s.turnStart(2))
+    const rpcId = h.claim('s1', 2)
+    if (queue === 'legacy') h.emit(...s.turnStart(2))
+    const early = await wait(id, 4)
+    assert.equal(early.timed_out, true)
+    assert.equal(early.state, 'queued')
+    h.emit(...s.userMessage(rpcId))
+    assert.equal((await h.call('status', { run_id: id })).state, 'running')
+    const reply = h.ask('s1', [QUESTIONS[0]])
+    const question = await wait(id)
+    assert.equal(question.state, 'waiting')
+    assert.equal(question.needs_input, 'answer')
+    const answer = await h.call('answer', { run_id: id, answers: [{ id: 'path', choose: [2] }] })
+    assert.equal(answer.submitted, true)
+    assert.deepEqual(await reply, { answers: [{ id: 'path', selected: ['Rewrite'] }] })
+    h.emit(...s.text('done'))
+    h.emit(...s.turnEnd('completed', 2))
+    h.emit(...s.status('idle'))
+    const done = await wait(id)
+    assert.equal(done.state, 'completed')
+    assert.equal(done.final_text, 'done')
+  })
 
-test('an edited queued message that starts with its user/message trailing behind keeps its run', async (t) => {
-  const h = startHost({ queue: true, recheckMs: 1500 }); t.after(h.close); await h.ready
-  const s = S('s1')
-  await h.call('send', { session_id: 's1', message: 'x' })
-  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[0].requestId)); h.inbox('s1')['next-turn'].shift()
-  const queued = await h.call('send', { session_id: 's1', message: 'X' })
-  await h.call('update_queued', { run_id: queued.run_id, action: 'edit', message: 'RIGHT-X' })
-  // Harness splices the edit in, then the turn ends and the edited message leaves the
-  // inbox for the conversation; its user/message only shows up after the first check.
-  const splice = (removedCount, inserted) => h.emit('session/event', { id: 's1' }, { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount, inserted } })
-  splice(1, [h.inbox('s1')['next-turn'][0]])
-  h.emit(...s.turnEnd())
-  h.inbox('s1')['next-turn'].shift()
-  splice(1, [])
-  await sleep(2200)
-  h.emit(...s.turnStart()); h.emit(...s.userMessage(h.calls.prompt[1].requestId))
-  await sleep(1200)
-  const st = await h.call('status', { run_id: queued.run_id })
-  assert.equal(st.state, 'running')
-  assert.equal(st.message_preview, 'RIGHT-X')
+  scenario('UI discard ends only its run, even during another turn', async (h, s, send, wait) => {
+    h.emit(...s.turnStart(1))
+    const gone = await send('remove')
+    const kept = await send('keep')
+    if (queue === 'exact') {
+      const message = h.inbox('s1')['next-turn'].shift()
+      h.emit('agent/inbox/discarded', { agent: { id: 's1' }, message })
+    } else h.splice('s1', 'next-turn', 0, 1, [], 'canceled')
+    const result = await wait(gone)
+    assert.equal(result.state, 'cancelled')
+    assert.match(result.error, /Removed from the Harness queue/)
+    assert.equal((await wait(kept, 0)).state, 'queued')
+    // If its user/message does arrive after all, it is taken up again.
+    h.emit(...s.userMessage(h.calls.prompt[0].requestId))
+    assert.equal((await wait(gone, 0)).state, 'running')
+  })
+
+  scenario('edit and steer re-enqueue the same request before a delayed user message', async (h, s, send, wait) => {
+    h.emit(...s.turnStart(1))
+    const id = await send('wrong')
+    await h.call('update_queued', { run_id: id, action: 'edit', message: 'right' })
+    await h.call('update_queued', { run_id: id, action: 'steer' })
+    assert.equal(h.inbox('s1')['next-step'][0].content[0].text, 'right')
+    assert.equal((await wait(id, 2)).state, 'queued')
+    const rpcId = h.claim('s1', 1, 'next-step')
+    assert.equal((await wait(id, 2)).state, 'queued')
+    h.emit(...s.userMessage(rpcId))
+    const result = await wait(id, 0)
+    assert.equal(result.state, 'running')
+    assert.equal(result.message_preview, 'right')
+  })
+
+  scenario('a failed turn cannot cancel a claim by the next turn', async (h, s, send, wait) => {
+    const a = await send('first')
+    const b = await send('second')
+    h.emit(...s.turnStart(1))
+    h.claim('s1', 1)
+    h.emit(...s.turnEnd('error', 1))
+    h.emit(...s.turnStart(2))
+    const rpcId = h.claim('s1', 2)
+    assert.equal((await wait(b, 2)).state, 'queued')
+    h.emit(...s.userMessage(rpcId))
+    h.emit(...s.turnEnd('completed', 2))
+    assert.equal((await wait(a)).state, 'cancelled')
+    assert.equal((await wait(b)).state, 'completed')
+  })
+
+  scenario('claim before admission survives a later canceled edit splice', async (h, s, send, wait) => {
+    const controller = h.ctx.sessionController
+    const prompt = controller.prompt
+    controller.prompt = async (request) => {
+      const result = await prompt(request)
+      h.emit(...s.turnStart(1))
+      h.claim('s1', 1)
+      return result
+    }
+    const id = await send('first')
+    controller.prompt = prompt
+    const other = await send('later')
+    await h.call('update_queued', { run_id: other, action: 'edit', message: 'edited' })
+    assert.equal((await wait(id, 2)).state, 'queued')
+    h.emit(...s.turnEnd('aborted', 1))
+    assert.equal((await wait(id)).state, 'cancelled')
+    assert.equal((await wait(other, 0)).state, 'queued')
+  })
+
+  scenario('a claim without user/message ends only after its turn stops', async (h, s, send, wait) => {
+    const controller = h.ctx.sessionController
+    // No observed insertion: the legacy host has to look up the rpcId.
+    controller.prompt = async (request) => {
+      h.inbox('s1')['next-turn'].push({ source: { rpcId: request.requestId } })
+      return { accepted: true }
+    }
+    const id = await send('aborted before first step')
+    const project = controller.projections
+    const gate = Promise.withResolvers()
+    controller.projections = async (request) => {
+      const snapshot = await project(request)
+      await gate.promise
+      return snapshot
+    }
+    h.emit(...s.turnStart(7))
+    h.claim('s1', 7)
+    controller.projections = project
+    // Even a slow projection must not lose the only turn/end.
+    assert.equal((await wait(id, 2)).state, 'queued')
+    h.emit(...s.turnEnd('error', 7))
+    gate.resolve()
+    const result = await wait(id)
+    assert.equal(result.state, 'cancelled')
+    assert.match(result.error, /Removed from the Harness queue/)
+  })
+
+  scenario('cancel includes both a claimed and a still queued run', async (h, s, send, wait) => {
+    const a = await send('claimed')
+    const b = await send('queued')
+    h.emit(...s.turnStart(1))
+    h.claim('s1', 1)
+    const result = await h.call('cancel', { session_id: 's1' })
+    assert.deepEqual(result.removed_from_queue, [a, b])
+    assert.deepEqual(result.queued_runs, [])
+    assert.equal((await wait(a)).state, 'cancelled')
+    assert.equal((await wait(b)).state, 'cancelled')
+  })
+
+  scenario('a claim during the final removal check wins over its stale inbox snapshot', async (h, s, send, wait) => {
+    const id = await send('move to next step')
+    h.emit(...s.turnStart(1))
+    const [message] = h.splice('s1', 'next-turn', 0, 1, [], 'canceled')
+    const controller = h.ctx.sessionController
+    const project = controller.projections
+    let reads = 0
+    controller.projections = async (request) => {
+      const snapshot = structuredClone(await project(request))
+      if (++reads === 2) {
+        h.splice('s1', 'next-step', 0, 0, [message])
+        h.claim('s1', 1, 'next-step')
+      }
+      return snapshot
+    }
+    assert.equal((await wait(id, 2.2)).state, 'queued')
+    assert.ok(reads >= 2)
+  })
+}
+
+test('inbox (legacy): an unmarked removal after the last turn settles even if another session has exact events', async (t) => {
+  const h = startHost({ queue: true }); t.after(h.close); await h.ready
+  h.emit('agent/inbox/claimed', { agent: { id: 'other' }, message: { source: {} }, turn: 1 })
+  const { run_id } = await h.call('send', { session_id: 's1', message: 'queued' })
+  h.emit(...S('s1').turnEnd('aborted', 1))
+  h.splice('s1', 'next-turn', 0, 1)
+  assert.equal((await h.call('wait', { run_id, timeout_s: 4 })).state, 'cancelled')
 })
 
 test('list_runs narrows to one session', async (t) => {
