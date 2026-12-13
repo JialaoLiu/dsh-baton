@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { ROOT, VERSION, config, hostAvailable, hostVersionSeen as versionOfHost, versionWarning } from './core.mjs'
-import { appDir, installApp, rewrite, stableNodePath, claudeConfigPath, codexConfigPath, antigravityConfigPath, editClaudeConfig, editCodexConfig, editAntigravityConfig, removeCodexHookBlock, noteCodexToolTimeout, readCodexToolTimeout } from './register.mjs'
+import { appDir, installApp, rewrite, harnessRuntime, stableNodePath, claudeConfigPath, codexConfigPath, antigravityConfigPath, editClaudeConfig, editCodexConfig, editAntigravityConfig, removeCodexHookBlock, noteCodexToolTimeout, readCodexToolTimeout } from './register.mjs'
 
 export { appDir, installApp, stableNodePath, claudeConfigPath, codexConfigPath, editClaudeConfig, editCodexConfig }
 
@@ -107,7 +107,8 @@ export async function setup({ remove = false } = {}) {
   // The same version is already in place (the Harness plugin copied it, say): leave it.
   const copy = !remove && inNpxCache() && !sameVersionAt(appDir())
   const root = !remove && inNpxCache() ? (copy ? installApp(ROOT) : appDir()) : ROOT
-  const entry = remove ? null : { command: stableNodePath(), args: [path.join(root, 'src', 'server.mjs')] }
+  const runtime = process.versions.electron ? harnessRuntime(process.execPath) : { command: stableNodePath() }
+  const entry = remove ? null : { ...runtime, args: [path.join(root, 'src', 'server.mjs')] }
   const lines = []
   if (root !== ROOT) lines.push(copy ? `Installed dsh-baton to ${root}` : `dsh-baton ${VERSION} is already in ${root}`)
   const register = (label, file, present, edit) => {
@@ -118,6 +119,7 @@ export async function setup({ remove = false } = {}) {
         ? (result === 'unchanged' ? 'not registered in' : 'removed from')
         : 'registered in'
       lines.push(`- ${label}: ${what} ${file}${!remove && result === 'unchanged' ? ' (already up to date)' : ''}`)
+      return true
     } catch (e) {
       lines.push(`- ${label}: FAILED to edit ${file}: ${e.message}`)
       process.exitCode = 1
@@ -127,12 +129,12 @@ export async function setup({ remove = false } = {}) {
   register('Claude Code', claudeFile, fs.existsSync(claudeFile) || fs.existsSync(path.join(os.homedir(), '.claude')), editClaudeConfig)
   const codexFile = codexConfigPath()
   const hadTimeout = fs.existsSync(codexFile) && readCodexToolTimeout(fs.readFileSync(codexFile, 'utf8')) !== null
-  register('Codex', codexFile, fs.existsSync(path.dirname(codexFile)), editCodexConfig)
-  if (!remove && fs.existsSync(codexFile)) noteCodexToolTimeout(codexFile, undefined, undefined, !hadTimeout)
+  const codexOk = register('Codex', codexFile, fs.existsSync(path.dirname(codexFile)), editCodexConfig)
+  if (codexOk && !remove && fs.existsSync(codexFile)) noteCodexToolTimeout(codexFile, undefined, undefined, !hadTimeout)
   const antigravityFile = antigravityConfigPath()
   register('Antigravity', antigravityFile, fs.existsSync(path.join(os.homedir(), '.gemini', 'antigravity')), editAntigravityConfig)
   // The Codex Stop hook plugins 0.6.0–0.6.3 added goes too, as the plugin takes it out.
-  if (fs.existsSync(codexFile)) {
+  if (codexOk && fs.existsSync(codexFile)) {
     try {
       if (rewrite(codexFile, (t) => removeCodexHookBlock(t, codexFile)) !== 'unchanged') lines.push(`- Codex Stop hook: removed from ${codexFile}`)
     } catch (e) {

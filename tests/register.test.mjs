@@ -2,6 +2,7 @@
 // throwaway home folder: copy to the app folder, write each client's entry, leave alone
 // what is already right.
 import { test } from 'node:test'
+import { spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -42,6 +43,50 @@ test('reads back the entries setup writes', () => {
   assert.equal(readClaudeEntry(''), null)
 })
 
+test('switching runtimes keeps user settings and changes only the Electron variable', () => {
+  const env = { DSH_BATON_BACKEND: 'host', DSH_BATON_WAIT_S: '3540', HTTPS_PROXY: 'http://proxy.example:8080' }
+  const json = JSON.stringify({ mcpServers: { 'dsh-baton': { command: 'old', disabled: true, env } } })
+  const settings = `startup_timeout_sec = 45
+enabled_tools = [
+  "dsh_wait",
+  "dsh_send",
+]
+enabled = false`
+  const toml = `[mcp_servers."dsh-baton"]
+command = 'old'
+args = [ # old path with a ]
+  'old[1]/server.mjs',
+]
+${settings}
+
+[mcp_servers.dsh-baton.env]
+${Object.entries(env).map(([k, v]) => `${k} = '${v}'`).join('\n')}
+`
+  const harness = { ...harnessRuntime('DeepSeek Harness.exe'), args: ['server.mjs'] }
+  const node = { command: 'node', args: ['server.mjs'] }
+  for (const edit of [editClaudeConfig, editAntigravityConfig, editCodexConfig]) {
+    const codex = edit === editCodexConfig
+    const read = codex ? readCodexEntry : readClaudeEntry
+    const first = edit(codex ? toml : json, harness)
+    assert.deepEqual(read(first), { ...harness, env: { ...env, ELECTRON_RUN_AS_NODE: '1' } })
+    const next = edit(first, node)
+    assert.deepEqual(read(next), { ...node, env })
+    assert.equal(edit(next, node), next)
+    if (codex) {
+      assert.ok(next.includes(settings))
+      assert.doesNotMatch(next, /old|ELECTRON_RUN_AS_NODE/)
+    } else assert.equal(JSON.parse(next).mcpServers['dsh-baton'].disabled, true)
+  }
+})
+
+test('Codex: an inline env must not be declared twice when switching to Harness', () => {
+  const text = `[mcp_servers.dsh-baton]
+env = { DSH_BATON_BACKEND = 'host', NO_PROXY = "localhost,example.org" }`
+  const next = editCodexConfig(text, { ...harnessRuntime('Harness'), args: ['server.mjs'] })
+  assert.doesNotMatch(next, /^env\s*=/m)
+  assert.deepEqual(readCodexEntry(next).env, { DSH_BATON_BACKEND: 'host', NO_PROXY: 'localhost,example.org', ELECTRON_RUN_AS_NODE: '1' })
+})
+
 test('first switch-on copies the server to the app folder and registers it for both clients', () => {
   const s = sandbox()
   try {
@@ -73,7 +118,7 @@ test('Antigravity: registered in ~/.gemini/config/mcp_config.json next to its ot
     const script = path.join(s.app, 'src', 'server.mjs')
     assert.deepEqual(cfg.mcpServers['dsh-baton'], { command: process.execPath, args: [script] }, 'no Claude Code "type", no empty env')
     assert.deepEqual(cfg.mcpServers.unityMCP, unity)
-    assert.deepEqual(cfg.mcpServers['dsh-bridge'], { command: 'node', args: ['/old/server.mjs'] }, 'not ours to remove: Antigravity never had the old name')
+    assert.equal(cfg.mcpServers['dsh-bridge'], undefined)
     assert.equal(states(s.run()).antigravity, 'unchanged')
   } finally { s.done() }
   // A config the user broke by hand is left as it is and named, for the plugin page to show.
@@ -103,7 +148,7 @@ test('Antigravity: registered in ~/.gemini/config/mcp_config.json next to its ot
   // The user's own keys on our entry (turned off in Antigravity) survive a new registration;
   // a file with a byte order mark is still read.
   const off = JSON.parse(editAntigravityConfig('\uFEFF{"mcpServers":{"dsh-baton":{"command":"old","env":{"X":"1"},"disabled":true}}}', { command: 'node', args: ['s.mjs'] }))
-  assert.deepEqual(off.mcpServers['dsh-baton'], { disabled: true, command: 'node', args: ['s.mjs'] })
+  assert.deepEqual(off.mcpServers['dsh-baton'], { disabled: true, command: 'node', args: ['s.mjs'], env: { X: '1' } })
 })
 
 test('a working table from before cwd gets it on the next start; a cwd the user set is kept', () => {
@@ -207,7 +252,7 @@ test('without a Node.js of its own, the server runs on Harness in Node mode', ()
     const codex = fs.readFileSync(s.codexFile, 'utf8')
     assert.deepEqual(readCodexEntry(codex), { command: exe, args: [script], env: { ELECTRON_RUN_AS_NODE: '1' } })
     assert.match(codex, /\[mcp_servers\.dsh-baton\.env\]\nELECTRON_RUN_AS_NODE = '1'\n(\n# dsh-baton: wakes Codex|$)/)
-    // A later run finds it working and leaves it, and a later edit replaces the env table too.
+    // A later run finds it working and leaves it, and switching to Node clears the launcher setting.
     assert.deepEqual(states(s.run({ find: () => null, fallback: harnessRuntime(exe) })), { claude: 'unchanged', codex: 'unchanged' })
     assert.doesNotMatch(editCodexConfig(codex, { command: '/n', args: ['/s'] }), /ELECTRON_RUN_AS_NODE/)
     // Without Node mode, Harness's binary would open the app: such an entry is rewritten.
@@ -322,4 +367,90 @@ test('the Codex Stop hook plugins 0.6.0-0.6.3 added is taken out with its trust,
   // Without Codex there is nothing to look at.
   const none = sandbox({ codex: false })
   try { assert.equal(none.run().codexHook, 'none') } finally { none.done() }
+})
+
+test('Codex registration preserves complete TOML values and comments', (t) => {
+  if (spawnSync('python3', ['-c', 'import tomllib']).status !== 0) return t.skip('python3 with tomllib unavailable')
+  const entry = { ...harnessRuntime('Harness'), args: ['server.mjs'] }
+  const parse = (body) => {
+    const input = editCodexConfig(body, entry, '/home')
+    assert.equal(editCodexConfig(input, entry, '/home'), input)
+    const parsed = spawnSync('python3', ['-c', 'import json,sys,tomllib; print(json.dumps(tomllib.loads(sys.stdin.read())))'], { input, encoding: 'utf8' })
+    assert.equal(parsed.status, 0, parsed.stderr)
+    return JSON.parse(parsed.stdout).mcp_servers['dsh-baton']
+  }
+  const header = '[mcp_servers.dsh-baton]\ncommand = "old"\n'
+  assert.equal(parse(header + 'env = { X = "1" } # ${HOME}').env.X, '1')
+  const dotted = parse(header + 'env.PROMPT = """first\nsecond"""\nenabled = false')
+  assert.equal(dotted.env.PROMPT, 'first\nsecond')
+  assert.equal(dotted.enabled, false)
+  const normal = parse(header + 'args = ["old"]\n[mcp_servers.dsh-baton.env]\nPATH = "mine"')
+  assert.deepEqual(normal.env, { ELECTRON_RUN_AS_NODE: '1', PATH: 'mine' })
+  const multiline = parse(`[mcp_servers.dsh-baton]
+command = """old
+[mcp_servers.other]
+command = 'a'"""
+args = [ # ]
+  '''old
+  ]''', """two
+  lines""",
+]
+env = { "X.Y" = '''first
+second''', A = "},]", B = "a,b" } # } ]
+settings = { options = [1, 2], inner = { key = "v" } }`)
+  assert.equal(multiline.command, 'Harness')
+  assert.deepEqual(multiline.args, ['server.mjs'])
+  assert.deepEqual(multiline.env, { ELECTRON_RUN_AS_NODE: '1', 'X.Y': 'first\nsecond', A: '},]', B: 'a,b' })
+  assert.equal(multiline.settings.inner.key, 'v')
+})
+
+test('unreadable Codex tables fail registration without a partial repair', () => {
+  const s = sandbox()
+  try {
+    const text = '[mcp_servers.dsh-baton]\ncommand = "old"\nargs = ["x" # ]\n'
+    fs.writeFileSync(s.codexFile, text)
+    const result = s.run().clients.find((c) => c.id === 'codex')
+    assert.equal(result.state, 'failed')
+    assert.match(result.error, /TOML/)
+    assert.equal(fs.readFileSync(s.codexFile, 'utf8'), text)
+  } finally { s.done() }
+})
+
+test('bridge settings survive registration, newer settings win and Claude switches to stdio', () => {
+  const entry = { command: 'node', args: ['server.mjs'] }
+  const old = { disabled: true, env: { DSH_BRIDGE_BACKEND: 'headless', X: 'old' } }
+  const current = { disabled: false, env: { X: 'new' } }
+  for (const edit of [editClaudeConfig, editAntigravityConfig]) {
+    const migrate = (extra) => {
+      const text = JSON.stringify({ mcpServers: { 'dsh-bridge': old, 'dsh-baton': extra } })
+      const servers = JSON.parse(edit(text, entry)).mcpServers
+      assert.equal(servers['dsh-bridge'], undefined)
+      return servers['dsh-baton']
+    }
+    assert.deepEqual(migrate().env, { DSH_BATON_BACKEND: 'headless', X: 'old' })
+    assert.equal(migrate().disabled, true)
+    assert.deepEqual(migrate(current).env, { DSH_BATON_BACKEND: 'headless', X: 'new' })
+    assert.equal(migrate(current).disabled, false)
+  }
+  const http = { type: 'http', url: 'https://example.invalid', headers: { X: '1' }, disabled: true, env: { Y: '2' } }
+  const claude = editClaudeConfig(JSON.stringify({ mcpServers: { 'dsh-baton': http } }), entry)
+  assert.deepEqual(JSON.parse(claude).mcpServers['dsh-baton'], { type: 'stdio', ...entry, disabled: true, env: http.env })
+  const before = '[mcp_servers.dsh-bridge]\nenabled = false\n[mcp_servers.dsh-bridge.env]\nDSH_BRIDGE_BACKEND = "headless"\nX = "old"\n'
+  const migrated = editCodexConfig(before, entry)
+  assert.match(migrated, /^enabled = false$/m)
+  assert.doesNotMatch(migrated, /dsh-bridge|DSH_BRIDGE_/)
+  assert.deepEqual(readCodexEntry(migrated).env, { DSH_BATON_BACKEND: 'headless', X: 'old' })
+  const both = editCodexConfig(before + '[mcp_servers.dsh-baton]\nenabled = true\nenv.X = "new"', entry)
+  assert.match(both, /^enabled = true$/m)
+  assert.deepEqual(readCodexEntry(both).env, { DSH_BATON_BACKEND: 'headless', X: 'new' })
+})
+
+test('Codex config with Windows path keys and \\U escapes is still edited', () => {
+  const text = '[projects."C:\\\\Users\\\\x"]\ntrust_level = "trusted"\n\n[k."\\U0001F600"]\ny = 2\n\n[mcp_servers.dsh-baton]\ncommand = "old"\ntool_timeout_sec = 3600\n'
+  const out = editCodexConfig(text, { command: 'node', args: ['s.mjs'] }, '/h')
+  assert.match(out, /\[projects\."C:\\\\Users\\\\x"\]\ntrust_level = "trusted"/)
+  assert.match(out, /\[k\."\\U0001F600"\]/)
+  assert.match(out, /command = 'node'/)
+  // An escape TOML does not have is still refused.
+  assert.throws(() => editCodexConfig('[p."C:\\q"]\n', { command: 'node', args: ['s.mjs'] }, '/h'))
 })

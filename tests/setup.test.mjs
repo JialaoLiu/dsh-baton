@@ -6,7 +6,7 @@ import { readCodexToolTimeout, addCodexToolTimeout, addCodexCwd } from '../src/r
 
 const entry = { command: 'C:\\Program Files\\nodejs\\node.exe', args: ['C:\\dev\\dsh-baton\\src\\server.mjs'] }
 
-test('Codex: replaces earlier dsh-baton tables, keeps everything else', () => {
+test('Codex: updates the launcher and keeps user settings', () => {
   const before = `model = "gpt-6-luna"
 
 [mcp_servers.dsh-baton]
@@ -24,10 +24,11 @@ command = "x"
 localeOverride = "zh-CN"
 `
   const after = editCodexConfig(before, entry, 'C:\\Users\\o')
-  assert.doesNotMatch(after, /old|DSH_BATON_WAIT_S/)
+  assert.doesNotMatch(after, /old/)
+  assert.match(after, /\[mcp_servers\.dsh-baton\.env\]\nDSH_BATON_WAIT_S = "1740"/)
   assert.match(after, /\[mcp_servers\.other\]\ncommand = "x"/)
   assert.match(after, /\[desktop\]\nlocaleOverride = "zh-CN"/)
-  assert.match(after, /\[mcp_servers\.dsh-baton\]\ncommand = 'C:\\Program Files\\nodejs\\node\.exe'\nargs = \['C:\\dev\\dsh-baton\\src\\server\.mjs'\]\ncwd = 'C:\\Users\\o'\ntool_timeout_sec = 1800\n$/, 'a tool_timeout_sec the user set is kept')
+  assert.match(after, /\[mcp_servers\.dsh-baton\]\ncommand = 'C:\\Program Files\\nodejs\\node\.exe'\nargs = \['C:\\dev\\dsh-baton\\src\\server\.mjs'\]\ncwd = 'C:\\Users\\o'\ntool_timeout_sec = 1800\n/, 'a tool_timeout_sec the user set is kept')
   assert.match(editCodexConfig('model = "x"\n', entry), /\ntool_timeout_sec = 3600\n$/, 'else an hour')
   assert.equal(editCodexConfig(after, entry, 'C:\\Users\\o'), after, 'running setup twice changes nothing')
   assert.equal(editCodexConfig(after, null).includes('dsh-baton'), false)
@@ -67,7 +68,7 @@ test('Codex cwd: the server starts in the home folder, not the conversation\'s (
   assert.equal(addCodexCwd(multi, '/home/o'), multi.replace('[mcp_servers.dsh-baton]\n', "[mcp_servers.dsh-baton]\ncwd = '/home/o'\n"))
   const bare = `[mcp_servers.dsh-baton]\ncommand = 'dsh-baton-mcp'\n\n[other]\nx = 1\n`
   assert.equal(addCodexCwd(bare, '/home/o'), bare.replace('[mcp_servers.dsh-baton]\n', "[mcp_servers.dsh-baton]\ncwd = '/home/o'\n"))
-  // setup rewrites the whole table: a cwd the user set survives that too.
+  // A cwd the user set survives re-registration too.
   assert.match(editCodexConfig(own, entry, '/home/o'), /\ncwd = '\/mine'\ntool_timeout_sec = 3600\n/)
   assert.doesNotMatch(editCodexConfig(own, entry, '/home/o'), /home\/o/)
 })

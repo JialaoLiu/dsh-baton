@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import * as core from './core.mjs'
-import { setup, stableNodePath } from './setup.mjs'
+import { setup } from './setup.mjs'
+import { cliCommand } from './register.mjs'
 import { runHook, parseHookInput } from './codex-hook.mjs'
 import { markWaiting } from './waiters.mjs'
 import { batonHome } from '../host/lib/socket.js'
@@ -71,9 +72,9 @@ function parse(argv) {
   return { flags, rest }
 }
 
-// This command line again, for a background command the client runs next (in Node mode when it
-// runs on Harness's own binary).
-const self = (args) => `${process.versions.electron ? 'ELECTRON_RUN_AS_NODE=1 ' : ''}"${stableNodePath()}" "${process.argv[1]}" ${args}`
+const [cmd, ...argv] = process.argv.slice(2)
+const { flags, rest } = parse(argv)
+const self = (args) => cliCommand(args, { cli: process.argv[1], shell: flags.shell })
 
 const print = (v) => console.log(JSON.stringify(v, null, 2))
 // --every 10m | 600s | 10 (minutes), default 10 minutes.
@@ -123,7 +124,7 @@ function cliHints(v, sender) {
   else if (out.state === 'completed') hint = `Harness replied: final_text is its answer. Tell the user what it says.${out.card?.state === 'offered' ? ' Harness also offered a card below its reply; the user can answer it in the Harness window.' : ''} To go on in this same Harness conversation, run: ${goOn}`
   else hint = `The run ended without a reply (state ${out.state}${out.error ? `: ${out.error}` : ''}). Tell the user; do not send it again unless they ask.`
   // The commands start with a quoted path: PowerShell runs that only after & (Dot, Windows 2026-12-05).
-  if (process.platform === 'win32' && hint.includes('"')) hint += ' In PowerShell, put "& " before the command.'
+  if (process.platform === 'win32' && flags.shell !== 'powershell' && hint.includes('"')) hint += ' In PowerShell, put "& " before the command.'
   return { ...out, hint }
 }
 
@@ -193,8 +194,6 @@ async function waitRun(runId, flags, { ask = false } = {}) {
 }
 
 async function main() {
-  const [cmd, ...argv] = process.argv.slice(2)
-  const { flags, rest } = parse(argv)
   switch (cmd) {
     case 'setup':
       return console.log(await setup({ remove: argv.includes('--remove') }))
@@ -228,12 +227,14 @@ async function main() {
       const args = sendArgs(message, flags)
       // A new conversation with no folder given goes to the sender's own fixed workspace
       // (Dot: ~/ChatGPT_Dot), registered in Harness's sidebar the first time.
-      if (!args.session_id && !args.cwd && !args.workspace_id) {
+      const create = !args.session_id && !args.cwd && !args.workspace_id
+      if (create) {
         const home = HOMES[args.sender]
         if (!home) throw new Error('A new conversation needs --cwd <dir> (or --session <id> to go on in one).')
         args.cwd = (await core.api.create_workspace({ path: path.join(os.homedir(), home.dir), title: home.title })).path
       }
-      const sent = await core.api.send(args)
+      // Workspace registration already had this command's one chance to launch Harness.
+      const sent = await core.api.send(args, { launch: !create })
       return waitRun(sent.run_id, flags, { ask: args.sender ?? true })
     }
     case 'status':

@@ -13,7 +13,7 @@ const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'sr
 function rpc(messages) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [SERVER], {
-      env: { ...process.env, DSH_BATON_BACKEND: 'host', DSH_BATON_SOCKET: path.join(os.tmpdir(), 'dshb-missing.sock') },
+      env: { ...process.env, DSH_BATON_BACKEND: 'host', DSH_BATON_LAUNCH_WAIT_S: '0', DSH_BATON_SOCKET: path.join(os.tmpdir(), 'dshb-missing.sock') },
     })
     let out = ''
     child.stdout.on('data', (d) => { out += d })

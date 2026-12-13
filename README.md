@@ -179,7 +179,7 @@ Working alone, Astra rated its own work 23/23; the independent check found 17/23
 ## How it works
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/architecture-dark.gif"><img src="./assets/readme/en/architecture.gif" width="100%" alt="MCP clients call dsh-baton-mcp over stdio; it reaches the dsh-baton-host plugin inside Harness through an owner-only local socket; the plugin drives Harness sessions live, with dsh headless as fallback"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/architecture-dark.gif"><img src="./assets/readme/en/architecture.gif" width="100%" alt="MCP clients call dsh-baton-mcp over stdio; it reaches the dsh-baton-host plugin inside Harness through an owner-only local socket; the plugin drives Harness sessions live, with dsh headless available by explicit opt-in"></picture>
 </p>
 
 <p align="center">
@@ -187,7 +187,7 @@ Working alone, Astra rated its own work 23/23; the independent check found 17/23
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/comparison-dark.svg"><img src="./assets/readme/en/comparison.svg" width="100%" alt="Plugin mode (the default) vs the headless fallback, both dsh-baton: only plugin mode shows runs live in the Harness UI, continues desktop sessions and uses desktop agent presets; both reuse the desktop sign-in"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/comparison-dark.svg"><img src="./assets/readme/en/comparison.svg" width="100%" alt="Plugin mode (the default) vs opt-in headless mode, both dsh-baton: only plugin mode shows runs live in the Harness UI, continues desktop sessions and uses desktop agent presets; both reuse the desktop sign-in"></picture>
 </p>
 
 **Pick a model:** just say which one, for example "hand it to DeepSeek, V4 Pro". `dsh_send` passes it as `model` (and `reasoning_effort`), matched against the models Harness lists, so a model Harness adds later works as soon as it shows up. It applies to that session only; Harness's default model stays as it was. `dsh_list_models` shows what is available.
@@ -220,7 +220,7 @@ Working alone, Astra rated its own work 23/23; the independent check found 17/23
 
 ### How a hand-over is checked
 
-You don't have to take DeepSeek's word for it. Before the run, dsh-baton notes what is in the folder. When the run ends it shows exactly which files were created, changed or deleted, and runs your project's own tests itself (`npm test`, or whatever the client passes as `checks`). A second, read-only DeepSeek agent then goes through the request point by point and ends with a table: requirement, met or not, and where (file:line). Claude or GPT reads just that, sends anything missing back in one message, and opens code only where a row says "not met". Unless `cwd` names another folder, the new Harness session starts in the folder you're already working in.
+You don't have to take DeepSeek's word for it. Before the run, dsh-baton notes what is in the folder. When the run ends it shows exactly which files were created, changed or deleted, and runs your project's own tests itself (`npm test`, or whatever the client passes as `checks`). With `checks`, the default request asks a second, read-only DeepSeek agent to review each requirement and provide a table listing each requirement, met or not, and where (file:line). Claude or GPT reads just that, sends anything missing back in one message, and opens code only where a row says "not met". Unless `cwd` names another folder, the new Harness session starts in the folder you're already working in.
 
 <p align="center">
   <img src="./docs/benchmarks/token-usage-2026-10/charts/evidence-chain.svg" width="100%" alt="Evidence chain of one real hand-over: the user asks, Codex writes the spec and checks, dsh-baton snapshots the folder, DeepSeek Harness writes 11 files, dsh-baton lists the changed files and runs npm test itself, Codex sends one fix back on its own, dsh-baton checks again, Codex accepts, and the benchmark's own test passes 13 of 13">
@@ -306,14 +306,18 @@ Dot runs in OpenAI's cloud, so it does not load the MCP servers on your computer
 
 </details>
 
-When the defaults don't fit, for example a different socket path or forcing headless mode:
+Use environment variables to change the socket path, adjust the launch timeout or choose headless mode.
 
 <details>
 <summary>Environment variables</summary>
 
+Re-registering keeps your settings in the MCP server entry's `env`.
+
 | Variable | Default | Meaning |
 |---|---|---|
-| `DSH_BATON_BACKEND` | `auto` | `auto`, `host` or `headless` |
+| `DSH_BATON_BACKEND` | `auto` | Both `auto` and `host` send through the plugin. Only explicit `headless` runs tasks through the CLI |
+| `DSH_BATON_LAUNCH_WAIT_S` | `60` | Seconds to wait for the plugin after starting Harness in the background. Set to `0` to disable automatic launch |
+| `DSH_BATON_CHECKS_REVIEW` | `subagent` | With `checks`, `subagent` requests a requirement table from a read-only sub-agent, `self` asks Harness to check its own work and provide the same table, and `none` appends nothing. With `none` the client decides from `evidence.checks` alone |
 | `DSH_BATON_HOME` | `~/.dsh-baton` | Socket and headless run records |
 | `DSH_BATON_SOCKET` | `$DSH_BATON_HOME/host.sock` | Plugin socket path (must match on both sides); on Windows mapped to a per-user named pipe, see [WINDOWS.md](WINDOWS.md) |
 | `DSH_BATON_WAIT_S` | Codex: its `tool_timeout_sec` for dsh-baton less 60 (3540 as the plugin sets it, else 270); others `50` | How long one `dsh_wait` call waits; keep it below the client's tool timeout |
@@ -324,12 +328,12 @@ When the defaults don't fit, for example a different socket path or forcing head
 
 </details>
 
-When the Harness plugin is not reachable:
+If the plugin does not answer, both MCP and CLI try to start Harness in the background on macOS and Windows. They send the task only once the plugin answers. A failed launch or timeout leaves the task unsent. Linux, permission errors, waits and goal follows never trigger a launch. Existing headless run records remain readable in every mode.
 
 <details>
-<summary>Headless fallback details</summary>
+<summary>Opting into headless mode</summary>
 
-When the plugin is unreachable, the MCP server falls back to Harness's `dsh headless` command. It can only continue sessions it created itself (headless does not load agent presets such as `standard`), and new sessions do not appear in the desktop sidebar. By default [`patches/account.patch.yml`](patches/account.patch.yml) reuses the desktop app's DeepSeek account sign-in, so no API key is needed.
+Set `DSH_BATON_BACKEND=headless` to run tasks without the desktop app. By default, Harness's `dsh headless` command uses the desktop DeepSeek sign-in through [`patches/account.patch.yml`](patches/account.patch.yml) and charges that account even if you selected a third-party model plugin in the app. It can only continue sessions it created itself. It skips desktop agent presets such as `standard`, and new sessions do not appear in the desktop sidebar.
 
 </details>
 

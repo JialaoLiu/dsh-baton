@@ -7,8 +7,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
-import { spawn, execFileSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { cliCommand } from '../src/register.mjs'
 import { within, antigravityConversationCwd } from '../src/folder.mjs'
 
 const SERVER = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'server.mjs')
@@ -165,12 +166,7 @@ test('Antigravity: no cwd means the conversation\'s project folder; without a pr
     // on Windows too (where its terminal is PowerShell, so a quoted executable needs `& `, and
     // the command falls back to the run record if the pipe is refused).
     if (process.platform === 'win32') {
-      assert.match(inProject.reply.wait_command, /^& "[^"]+" "[^"]+cli\.mjs" wait hrun-1$/)
-      const errors = execFileSync('powershell.exe', [
-        '-NoProfile', '-NonInteractive', '-Command',
-        '$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseInput($env:DSH_TEST_CMD, [ref]$t, [ref]$e); Write-Output $e.Count',
-      ], { env: { ...process.env, DSH_TEST_CMD: inProject.reply.wait_command }, encoding: 'utf8', windowsHide: true }).trim()
-      assert.equal(errors, '0', `wait_command must parse cleanly in Windows PowerShell: ${inProject.reply.wait_command}`)
+      assert.match(inProject.reply.wait_command, /^& '.+' '.+cli\.mjs' wait hrun-1 --shell powershell$/)
     } else {
       assert.match(inProject.reply.wait_command, /^"[^"]+" "[^"]+cli\.mjs" wait hrun-1$/)
     }
@@ -187,6 +183,62 @@ test('Antigravity: no cwd means the conversation\'s project folder; without a pr
     const unknown = await sendFrom({ clientName: 'antigravity-client', cwd: root, args: { message: 'hi' }, meta: agMeta(ag.data, 'c-new') })
     assert.equal(unknown.host, undefined, 'a conversation not in the database yet: no guess')
   } finally { ag.close(); rm(project) }
+})
+
+const windows = { platform: 'win32', client: 'antigravity', node: "C:\\App's $dir`\\node.exe", cli: "C:\\a'b\\cli.mjs" }
+
+test('only Windows Antigravity gets PowerShell, including on the Harness binary', () => {
+  const run = "& 'C:\\App''s $dir`\\node.exe' 'C:\\a''b\\cli.mjs'"
+  const args = 'wait hrun-1'
+  assert.equal(cliCommand(args, { ...windows, electron: false }), `${run} ${args} --shell powershell`)
+  const electron = cliCommand(args, { ...windows, electron: true })
+  assert.ok(electron.includes(`${run} @args | Write-Output`))
+  assert.ok(electron.endsWith(`} ${args} --shell powershell`))
+  const bash = `"${windows.node}" "${windows.cli}" ${args}`
+  assert.equal(cliCommand(args, { ...windows, client: 'claude', electron: true }), `ELECTRON_RUN_AS_NODE=1 ${bash}`)
+  assert.equal(cliCommand(args, { ...windows, platform: 'darwin', electron: false }), bash)
+})
+
+test('PowerShell parses wait and follow, waits for output and restores the Electron setting', (t) => {
+  const flags = ['-NoProfile', '-NonInteractive', '-Command']
+  const pwsh = process.env.DSH_TEST_PWSH || ['pwsh', 'powershell.exe'].find((bin) =>
+    spawnSync(bin, [...flags, 'exit 0'], { windowsHide: true }).status === 0)
+  if (!pwsh) return t.skip('PowerShell not installed')
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-ps-'))
+  t.after(() => rm(dir))
+  const cli = path.join(dir, "test's $dir`.mjs")
+  fs.writeFileSync(cli, `
+    console.log(JSON.stringify({ mode: process.env.ELECTRON_RUN_AS_NODE, args: process.argv.slice(2) }))
+    console.error('from stderr')
+    process.exitCode = 3
+  `)
+  const advice = ' --until turn --every 10m'
+  const forms = [false, true].flatMap((electron) => {
+    const build = (args) => cliCommand(args, { ...windows, electron })
+    const report = ' --until turn --cursor 1:5 --every 600s'
+    return [build('wait hrun-1'), build('wait hrun-1') + advice, build('follow ses-1'),
+      build('wait hrun-1' + report), build('follow ses-1' + report), build('follow ses-1 --until goal --cursor 1:5')]
+  })
+  const cmd = cliCommand('wait hrun-1', { ...windows, electron: true, node: process.execPath, cli }) + advice
+  const script = `
+    foreach ($line in (ConvertFrom-Json $env:DSH_TEST_COMMANDS)) {
+      $tokens = $errors = $null
+      [void][System.Management.Automation.Language.Parser]::ParseInput($line, [ref]$tokens, [ref]$errors)
+      if ($errors.Count) { throw "$line : $errors" }
+    }
+    $before = $env:ELECTRON_RUN_AS_NODE
+    ${cmd}
+    if ($before -cne $env:ELECTRON_RUN_AS_NODE) { throw 'Electron setting changed' }
+    exit $LASTEXITCODE
+  `
+  for (const previous of [undefined, 'previous']) {
+    const env = { ...process.env, DSH_TEST_COMMANDS: JSON.stringify([...forms, cmd]), ELECTRON_RUN_AS_NODE: previous }
+    const r = spawnSync(pwsh, [...flags, script], { env, encoding: 'utf8', windowsHide: true })
+    assert.equal(r.status, 3, r.error?.message ?? r.stderr)
+    assert.deepEqual(JSON.parse(r.stdout), { mode: '1', args: 'wait hrun-1 --shell powershell --until turn --every 10m'.split(' ') })
+    assert.match(r.stderr, /from stderr/)
+  }
 })
 
 test('a followup into a session says how to change it while it waits in the queue', async () => {

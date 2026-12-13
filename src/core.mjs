@@ -1,287 +1,22 @@
-// Core logic shared by the MCP server and the CLI: locating DeepSeek Harness,
-// reading its saved sessions, and running headless turns as detached background runs.
+// Shared by the MCP server and the CLI.
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
-import net from 'node:net'
-import { spawn, execFileSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
-import { setting, batonHome, socketEndpoint, hostEndpoints } from '../host/lib/socket.js'
+import { spawn } from 'node:child_process'
 import * as evidence from './evidence.mjs'
-
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-export const ROOT = path.resolve(HERE, '..')
-
-const MAC_DSH = '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
-
-export const config = {
-  dshHome: process.env.DSH_HOME || path.join(os.homedir(), '.dsh'),
-  batonHome: batonHome(),
-  // Extra --patch overlays, separated by the platform path delimiter.
-  extraPatches: (setting('PATCHES') || '').split(path.delimiter).filter(Boolean),
-  // Set DSH_BATON_ACCOUNT=0 to use the API-key route instead of the desktop account sign-in.
-  useAccount: setting('ACCOUNT') !== '0',
-}
-
-const IS_WIN = process.platform === 'win32'
-
-// The Windows desktop app has no standalone dsh launcher: its CLI is a script
-// packed in app.asar, run by the app's own Electron binary in Node mode.
-// It installs per user into %LOCALAPPDATA%\Programs by default, but the folder
-// can be chosen at install time, so the uninstall entries are read as well.
-function winHarnessExe() {
-  const dirs = [path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Programs', 'DeepSeek Harness')]
-  for (const hive of ['HKCU', 'HKLM']) {
-    try {
-      const out = execFileSync('reg', ['query', `${hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall`, '/s', '/v', 'InstallLocation'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).toString()
-      for (const m of out.matchAll(/InstallLocation\s+REG_\w+\s+(.+)/g)) dirs.push(m[1].trim().replace(/^"|"$/g, ''))
-    } catch { /* no such key */ }
-  }
-  return dirs.map((d) => path.join(d, 'DeepSeek Harness.exe')).find((exe) => fs.existsSync(exe))
-}
-const WIN_DSH_SCRIPT = ['resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js']
-const WIN_DSH_LAUNCHER = ['resources', 'runtime', 'cli', 'bin', 'dsh.cmd']
-
-export function dshBin() {
-  if (process.env.DSH_BIN) return process.env.DSH_BIN
-  if (fs.existsSync(MAC_DSH)) return MAC_DSH
-  try {
-    const hits = execFileSync(IS_WIN ? 'where' : 'which', ['dsh'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).toString().split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
-    // `where` also lists extensionless shell shims that Windows cannot start; prefer a runnable one.
-    const hit = (IS_WIN && hits.find((h) => /\.(exe|cmd|bat)$/i.test(h))) || hits[0]
-    if (hit) return hit
-  } catch { /* not on PATH */ }
-  const exe = IS_WIN && winHarnessExe()
-  if (exe) {
-    // Harness ≥ 0.2.1 ships its own launcher (the one its "add dsh to PATH" setting
-    // exposes); older builds only have the CLI packed in app.asar.
-    const launcher = path.join(path.dirname(exe), ...WIN_DSH_LAUNCHER)
-    return fs.existsSync(launcher) ? launcher : exe
-  }
-  throw new Error('DeepSeek Harness CLI not found. Install DeepSeek Harness or set DSH_BIN to the dsh launcher.')
-}
-
-// How to start dsh with these arguments: { file, args, options }. On Windows a
-// .cmd/.bat launcher needs cmd.exe (Node refuses to spawn it directly), and the
-// desktop app's own exe runs the packed CLI script with ELECTRON_RUN_AS_NODE=1.
-export function dshCommand(args, bin = dshBin(), platform = process.platform) {
-  if (platform !== 'win32') return { file: bin, args, options: {} }
-  if (/\.(cmd|bat)$/i.test(bin)) {
-    const quote = (a) => (/[\s"&|<>^()%!]/.test(a) || a === '' ? `"${a.replace(/"/g, '""')}"` : a)
-    const line = [bin, ...args].map(quote).join(' ')
-    return { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${line}"`], options: { windowsVerbatimArguments: true } }
-  }
-  if (/DeepSeek Harness\.exe$/i.test(bin)) {
-    return { file: bin, args: [path.join(path.dirname(bin), ...WIN_DSH_SCRIPT), ...args], options: { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } }
-  }
-  return { file: bin, args, options: {} }
-}
-
-// Stop a process. On Windows the dsh we started may be cmd.exe or Electron with
-// children of its own, so the whole tree of that one pid is ended.
-function stopProcess(pid) {
-  if (!IS_WIN) return process.kill(pid, 'SIGTERM')
-  execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
-}
-
-// Expand `~`, resolve, and follow symlinks when the path exists, so the same
-// folder always compares equal (on macOS /tmp is a link to /private/tmp).
-export function normalizePath(p) {
-  const abs = path.resolve(p.replace(/^~(?=$|[\\/])/, os.homedir()))
-  try { return fs.realpathSync.native(abs) } catch { return abs }
-}
-
-function patchArgs() {
-  const patches = []
-  if (config.useAccount) patches.push(path.join(ROOT, 'patches', 'account.patch.yml'))
-  patches.push(...config.extraPatches)
-  return patches.flatMap((p) => ['--patch', p])
-}
+import {
+  config, dshBin, dshCommand, hostAvailable, hostCall, hostFeatures, hostVersion,
+  isHostRun, IS_WIN, normalizePath, patchArgs, setting, stopProcess, useHost, VERSION,
+} from './harness.mjs'
+export {
+  config, dshBin, dshCommand, hostAvailable, hostCall, hostSocket, hostVersionSeen,
+  isHostRun, normalizePath, ROOT, senderOf, setting, socketEndpoint, VERSION, versionWarning,
+} from './harness.mjs'
 
 // ---------------------------------------------------------------------------
-// Host plugin (dsh-baton-host) running inside the Harness desktop app / `dsh web`.
-// Preferred backend: prompts go through the host's own session controller, so
-// they work on any session and show up live in the Harness UI.
-
-// The socket helpers are shared with the host plugin, so the two always agree.
-export { socketEndpoint, setting }
-export const hostSocket = () => hostEndpoints()[0]
-
-// Tries each endpoint in turn: a host plugin from before the rename listens on the old
-// pipe name on Windows until Harness restarts.
-export async function hostCall(method, params, options) {
-  const endpoints = hostEndpoints()
-  for (let i = 0; ; i++) {
-    try {
-      return await hostCallAt(endpoints[i], method, params, options)
-    } catch (e) {
-      // Refused the pipe (a sandboxed terminal): a call that changes nothing goes through a file.
-      if (['EPERM', 'EACCES'].includes(e?.code) && FILE_METHODS.has(method)) {
-        try { return await hostCallByFile(method, params, options) } catch (f) { if (f.noFileHost) throw e; throw f }
-      }
-      if (!e.hostDown || i === endpoints.length - 1) throw e
-    }
-  }
-}
-
-// --- calls through a file -------------------------------------------------------
-// For a process that may not open Harness's pipe but may read and write <baton home>
-// (Antigravity's sandboxed terminal on Windows): the call goes in rpc/<id>.req.json; the
-// plugin takes it (rpc/<id>.work, touched while the call runs) and answers in rpc/<id>.res.json.
-// Only ping, status, wait and follow: a waiter in a sandbox follows a run and its Harness goal
-// in the background. A plugin from before 0.6.23 takes no request: noFileHost, and the caller
-// does what it did before (the run record, or dsh_wait).
-const FILE_METHODS = new Set(['ping', 'status', 'wait', 'follow'])
-const FILE_CLAIM_MS = Number(process.env.DSH_BATON_RPC_CLAIM_MS) || 5000
-const FILE_STALE_MS = Number(process.env.DSH_BATON_RPC_STALE_MS) || 20_000
-const exists = (f) => { try { fs.statSync(f); return true } catch { return false } }
-
-async function hostCallByFile(method, params = {}, { timeoutMs = 15000 } = {}) {
-  const dir = path.join(batonHome(), 'rpc')
-  const deadline = timeoutMs ? Date.now() + timeoutMs : Infinity
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-  for (let attempt = 0; ; attempt++) {
-    const id = crypto.randomUUID()
-    const req = path.join(dir, `${id}.req.json`), work = path.join(dir, `${id}.work`), res = path.join(dir, `${id}.res.json`)
-    try {
-      fs.mkdirSync(dir, { recursive: true })
-      fs.writeFileSync(`${req}.tmp`, JSON.stringify({ method, params }), { mode: 0o600 })
-      fs.renameSync(`${req}.tmp`, req)
-    } catch (e) {
-      try { fs.rmSync(`${req}.tmp`, { force: true }) } catch { /* not there */ }
-      throw Object.assign(new Error(`dsh-baton may not write ${dir} either (${e.code ?? e.message})`), { noFileHost: true })
-    }
-    const sent = Date.now()
-    let lost = false
-    for (;;) {
-      if (exists(res)) {
-        let reply
-        try { reply = JSON.parse(fs.readFileSync(res, 'utf8')) } catch { await sleep(100); continue } // still being renamed in
-        fs.rmSync(res, { force: true })
-        if (reply.error) throw new Error(String(reply.error))
-        return reply.result
-      }
-      if (exists(req)) {
-        // Nobody took it: no plugin answers files (older than 0.6.23, or Harness closed).
-        if (Date.now() - sent > FILE_CLAIM_MS) {
-          fs.rmSync(req, { force: true })
-          throw Object.assign(new Error('dsh-baton-host took no file request'), { noFileHost: true })
-        }
-      } else if (!exists(work)) {
-        if (exists(res)) continue
-        lost = true // taken, then neither answered nor still at work: the plugin went away
-      } else {
-        let beat = Date.now()
-        try { beat = fs.statSync(work).mtimeMs } catch { /* just finished */ }
-        if (Date.now() - beat > FILE_STALE_MS) lost = true
-      }
-      if (lost) break
-      if (Date.now() > deadline) {
-        const untaken = exists(req)
-        for (const f of [req, res]) fs.rmSync(f, { force: true })
-        if (untaken) throw Object.assign(new Error('dsh-baton-host took no file request'), { noFileHost: true })
-        throw new Error(`dsh-baton-host did not answer ${method} in time`)
-      }
-      await sleep(300)
-    }
-    // The plugin went away mid-call (reloaded or updated): ask again once one answers.
-    if (attempt >= 5 || Date.now() > deadline) throw Object.assign(new Error(`dsh-baton-host went away while answering ${method}`), { hostClosed: true })
-    await sleep(2000)
-  }
-}
-
-function hostCallAt(endpoint, method, params = {}, { timeoutMs = 15000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const conn = net.connect(endpoint)
-    let buf = ''
-    let settled = false
-    const finish = (error, value) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      conn.destroy()
-      error ? reject(error) : resolve(value)
-    }
-    const timer = timeoutMs ? setTimeout(() => finish(new Error(`dsh-baton-host did not answer ${method} in time`)), timeoutMs) : null
-    conn.setEncoding('utf8')
-    conn.on('connect', () => conn.write(JSON.stringify({ id: 1, method, params }) + '\n'))
-    conn.on('data', (chunk) => {
-      buf += chunk
-      const nl = buf.indexOf('\n')
-      if (nl === -1) return
-      let msg
-      try { msg = JSON.parse(buf.slice(0, nl)) } catch { msg = null }
-      if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return finish(new Error(`dsh-baton-host sent an unreadable reply to ${method}`))
-      msg.error ? finish(new Error(String(msg.error))) : finish(null, msg.result)
-    })
-    // Refused rather than absent: Harness is running but this process may not open its pipe or
-    // socket (Antigravity's sandboxed terminal on Windows). Waiting for Harness to come back
-    // would never end, so it fails at once and says what to use instead.
-    conn.on('error', (e) => finish(['EPERM', 'EACCES'].includes(e.code)
-      ? Object.assign(new Error(`dsh-baton may not connect to Harness from here (${e.code} on ${endpoint}): this process is not allowed to, as in a sandboxed terminal. Use the dsh_* tools instead (dsh_wait, dsh_status).`), { code: e.code })
-      : Object.assign(e, { hostDown: true })))
-    // Harness quitting closes the connection mid-call: marked so a wait can wait for it to come back.
-    conn.on('close', () => finish(Object.assign(new Error(`dsh-baton-host closed the connection before answering ${method}`), { hostClosed: true })))
-  })
-}
-
-export const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version
-
-// The plugin version from the last successful ping.
-let hostVersion = null
-let hostFeatures = []
-
-export async function hostAvailable() {
-  try {
-    const pong = await hostCall('ping', {}, { timeoutMs: 2000 })
-    hostVersion = pong?.version ?? null
-    hostFeatures = Array.isArray(pong?.features) ? pong.features : []
-    hostRefused = null
-    return true
-  } catch (e) {
-    hostRefused = ['EPERM', 'EACCES'].includes(e?.code) ? e : null
-    return false
-  }
-}
-// The pipe is there but this process may not open it (a sandboxed terminal: Antigravity on
-// Windows). Not a closed Harness, so no headless fallback; callers see the code.
-let hostRefused = null
-
-export const hostVersionSeen = () => hostVersion
-
-// The plugin and the MCP server update separately (Harness and npx), so they can drift.
-// A different major.minor gets a note asking to update the older side to the newer side's
-// exact version; patch releases mix. Not @latest: on a pre-release that would go back a version
-// (and Harness resolves a tag such as @next to a broken tarball, so the plugin needs the number).
-const minorOf = (v) => String(v).split('.').slice(0, 2).join('.')
-const parts = (v) => String(v).split('-')[0].split('.').map(Number)
-const older = (a, b) => { const x = parts(a), y = parts(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i]; return false }
-export function versionWarning(plugin = hostVersion, server = VERSION) {
-  if (!plugin || minorOf(plugin) === minorOf(server)) return null
-  const fix = older(plugin, server)
-    ? `Update the plugin in Harness: Plugins → dsh-baton-host → Uninstall, then Add plugin → dsh-baton-host@${server}.`
-    : `Update the server: \`npx -y dsh-baton-mcp@${plugin} setup\`.`
-  return `The Harness plugin dsh-baton-host is ${plugin} but this MCP server is ${server}. ${fix}`
-}
-
-// Who a relayed message is from, shown on it in the Harness chat: DSH_BATON_SENDER if set,
-// else the MCP client's name (claude-code, claude-ai → claude; codex-mcp-client → codex;
-// antigravity-client → antigravity, whichever model the Antigravity conversation runs).
-export function senderOf(clientName = setting('SENDER')) {
-  const n = String(clientName ?? '').toLowerCase()
-  if (n.includes('antigravity')) return 'antigravity'
-  if (n.includes('claude')) return 'claude'
-  if (n.includes('codex')) return 'codex'
-  const slug = n.replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32)
-  return slug || undefined
-}
-
-export const isHostRun = (runId) => typeof runId === 'string' && runId.startsWith('hrun-')
-
-// ---------------------------------------------------------------------------
-// Sessions (headless fallback: read straight from ~/.dsh/sessions)
+// Sessions (headless: read straight from ~/.dsh/sessions)
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 
@@ -465,7 +200,7 @@ export function startRun({ message, session_id, cwd }) {
     message_preview: message.slice(0, 200),
   })
 
-  const runner = spawn(process.execPath, [path.join(HERE, 'cli.mjs'), '_run', runId], {
+  const runner = spawn(process.execPath, [path.join(import.meta.dirname, 'cli.mjs'), '_run', runId], {
     detached: true, stdio: 'ignore', cwd: workdir, env: process.env, windowsHide: true,
   })
   runner.unref()
@@ -608,32 +343,29 @@ export function listRuns({ limit = 10, session_id } = {}) {
     .filter((r) => r && (!session_id || r.session_id === session_id)).slice(0, limit)
 }
 
-// ---------------------------------------------------------------------------
-// Backend routing. DSH_BATON_BACKEND = auto (default) | host | headless.
-// auto uses the host plugin when its socket answers, else falls back to headless.
-
-async function useHost() {
-  const mode = setting('BACKEND') || 'auto'
-  if (mode === 'headless') return false
-  const up = await hostAvailable()
-  if (!up && hostRefused) throw hostRefused
-  if (!up && mode === 'host') throw new Error(`dsh-baton-host is not reachable at ${hostSocket()}. Is DeepSeek Harness running with the dsh-baton-host plugin enabled?`)
-  return up
+function reviewMode() {
+  const mode = setting('CHECKS_REVIEW')
+  return mode === 'none' || mode === 'self' ? mode : 'subagent'
 }
 
-// Said with a finished run's reply: review from the evidence dsh-baton produced, read code only
-// where it points, and send every fix back in one message. In the message's language: Chinese
-// when it has CJK characters, else English.
-export function reviewRequest(message) {
-  return /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/.test(message)
-    ? '\n\n---\n完成后，启动一个只读子代理，对照上面的每一项需求检查，然后在最终回复末尾附上它的表格：需求 | 是否满足（是 / 否 / 不确定）| 证据（文件:行 或测试名）。标为"否"的先修好再回复。'
-    : '\n\n---\nWhen the work is done, start a read-only sub-agent to check it against every requirement above, then end your final reply with its table: requirement | met (yes / no / unclear) | evidence (file:line or test name). Fix anything marked no before replying.'
+export function reviewRequest(message, review = reviewMode()) {
+  if (review === 'none') return ''
+  const self = review === 'self'
+  if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]/.test(message)) {
+    const request = self
+      ? '请自己对照上面的每一项需求检查，然后在最终回复末尾附上表格'
+      : '启动一个只读子代理，对照上面的每一项需求检查，然后在最终回复末尾附上它的表格'
+    return `\n\n---\n完成后，${request}：需求 | 是否满足（是 / 否 / 不确定）| 证据（文件:行 或测试名）。标为"否"的先修好再回复。`
+  }
+  const request = self
+    ? 'check it yourself against every requirement above, then end your final reply with a table'
+    : 'start a read-only sub-agent to check it against every requirement above, then end your final reply with its table'
+  return `\n\n---\nWhen the work is done, ${request}: requirement | met (yes / no / unclear) | evidence (file:line or test name). Fix anything marked no before replying.`
 }
 
 export const ENDED_HINT = 'evidence is produced by dsh-baton (files changed, checks it ran), not by the Harness reply: trust it over final_text. If a check failed, a requirement has no check, or a file the task needs is missing from evidence.changes, send all fixes back in one message to the same session, quoting the failing output; do not reproduce failures or write test scripts yourself. If every check passed and final_text ends with a review table whose rows are all met, accept it without reading code; read code only for rows marked no or unclear.'
-// Sent without checks there is no check output to come: a follow-up only to get one costs a
-// round and tells nothing the review table does not.
-const NO_CHECKS_HINT = 'evidence is produced by dsh-baton (files changed), not by the Harness reply. This message was sent without checks, so there is no check output to wait for: do not send a follow-up only to get one. If a file the task needs is missing from evidence.changes or final_text reports a failure, send all fixes back in one message to the same session; do not reproduce failures or write test scripts yourself. If final_text ends with a review table whose rows are all met, accept it without reading code; read code only for rows marked no or unclear.'
+const CHECKS_ONLY_HINT = 'Decide from evidence.checks alone. If every check passed, accept the result. Otherwise send all failures back in one message to the same session, quoting the failing output.'
+const NO_CHECKS_HINT = 'evidence is produced by dsh-baton (files changed), not by the Harness reply. This message was sent without checks, so there is no check output to wait for: do not send a follow-up only to get one. If a file the task needs is missing from evidence.changes or final_text reports a failure, send all fixes back in one message to the same session; do not reproduce failures or write test scripts yourself.'
 // A check that failed because a command or module was not found ran in another environment
 // than Harness used (another python, PATH), which says nothing about the code.
 const MISSING_TOOL = /command not found|not recognized as (?:an internal|the name)|No module named|ModuleNotFoundError|Cannot find module|: not found\b/i
@@ -661,7 +393,9 @@ const CARD_HINT = (card, runId) => {
 export function endedHint(st) {
   const checks = st?.evidence?.checks
   const shared = (st?.card?.state === 'offered' && st.card.choices?.length ? CARD_HINT(st.card, st.run_id) : '') + (st?.left_running?.length ? LEFT_RUNNING_HINT(st.left_running) : '') + (st?.evidence?.same_folder_runs?.length ? SHARED_HINT(st.evidence.same_folder_runs) : '') + (st?.evidence?.changes?.truncated ? TRUNCATED_HINT : '') + (st?.evidence?.worktrees?.length ? WORKTREE_HINT(st.evidence.worktrees) : '') + (st?.approvals_allowed?.length ? APPROVALS_HINT(st.approvals_allowed) : '')
-  const hint = !checks?.length ? NO_CHECKS_HINT + shared : ENDED_HINT + (checks.some((c) => !c.passed && MISSING_TOOL.test(c.output_tail ?? '')) ? ENV_HINT : '') + shared
+  const checked = st?.evidence?.checks_review === 'none' ? CHECKS_ONLY_HINT : ENDED_HINT
+  const missing = checks?.some((c) => !c.passed && MISSING_TOOL.test(c.output_tail ?? ''))
+  const hint = (checks?.length ? checked : NO_CHECKS_HINT) + (missing ? ENV_HINT : '') + shared
   return st?.goal ? `${goalHint(st.goal, st.session_id)} ${hint}` : hint
 }
 
@@ -817,7 +551,7 @@ function rememberWorkFolder(sessionId, folder) {
     writeJson(workFoldersFile(), all)
   } catch { /* checks then run in the session's own folder */ }
 }
-async function runFolder(a, st) {
+async function runFolder(a, st, host) {
   if (st?.work_folder && fs.existsSync(st.work_folder)) return st.work_folder
   if (a.cwd) return path.resolve(a.cwd.replace(/^~(?=$|[\\/])/, os.homedir()))
   // A kept folder that is gone (deleted, a drive not connected): the session's own folder instead.
@@ -825,9 +559,12 @@ async function runFolder(a, st) {
   if (typeof kept === 'string' && fs.existsSync(kept)) return kept
   if (st?.cwd) return st.cwd
   try {
-    if (a.workspace_id) return (await api.workspaces()).find((w) => w.id === a.workspace_id)?.path
+    if (host && a.workspace_id) return (await hostCall('workspaces')).find((w) => w.id === a.workspace_id)?.path
     const sid = a.session_id ?? st?.session_id
-    if (sid) return (await api.list_sessions({ query: sid, limit: 5 })).find((x) => x.session_id === sid)?.cwd
+    if (!sid) return
+    const query = { query: sid, limit: 5 }
+    const sessions = host ? await hostCall('list_sessions', query) : listSessions(query)
+    return sessions.find((x) => x.session_id === sid)?.cwd
   } catch { /* no folder, no evidence */ }
   return undefined
 }
@@ -886,40 +623,43 @@ export const harnessDownHint = (again = 'call dsh_wait again with the same run_i
 export const HARNESS_DOWN_HINT = harnessDownHint()
 
 export const api = {
-  async workspaces() {
-    if (!(await useHost())) throw new Error('Listing workspaces needs the dsh-baton-host plugin running inside DeepSeek Harness.')
-    return hostCall('workspaces')
+  async workspaces({ signal } = {}) {
+    if (!(await useHost({ signal }))) throw new Error('Listing workspaces needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+    return hostCall('workspaces', {}, { signal })
   },
-  async models() {
-    if (!(await useHost())) throw new Error('Listing models needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+  async models({ signal } = {}) {
+    if (!(await useHost({ signal }))) throw new Error('Listing models needs the dsh-baton-host plugin running inside DeepSeek Harness.')
     try {
-      return await hostCall('models')
+      return await hostCall('models', {}, { signal })
     } catch (error) {
       if (!/Unknown method: models/.test(error?.message)) throw error
       throw new Error(`The Harness plugin dsh-baton-host ${hostVersion ?? ''} is too old to list models; this MCP server is ${VERSION}. Update the plugin: Plugins → dsh-baton-host → Uninstall, then Add plugin → dsh-baton-host@${VERSION}.`.replace('  ', ' '))
     }
   },
-  async create_workspace(a) {
-    if (!(await useHost())) throw new Error('Creating workspaces needs the dsh-baton-host plugin running inside DeepSeek Harness.')
-    return hostCall('create_workspace', a)
+  async create_workspace(a, { signal } = {}) {
+    if (!(await useHost({ signal }))) throw new Error('Creating workspaces needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+    return hostCall('create_workspace', a, { signal })
   },
   async list_sessions(a = {}) {
-    return (await useHost()) ? tag('host', await hostCall('list_sessions', a)) : tag('headless', listSessions(a))
+    return (await useHost({ launch: false, offline: true })) ? tag('host', await hostCall('list_sessions', a)) : tag('headless', listSessions(a))
   },
   async read_session(a) {
-    return (await useHost()) ? tag('host', await hostCall('read_session', a)) : tag('headless', readSession(a))
+    return (await useHost({ launch: false, offline: true })) ? tag('host', await hostCall('read_session', a)) : tag('headless', readSession(a))
   },
   // checks stay here: dsh-baton runs them itself when the run ends (see evidence.mjs).
-  // A hand-over (a message with checks) also asks Harness to have a read-only sub-agent
-  // review the work against the spec and end with a table, so the client can decide from
-  // that table and the evidence instead of reading the code itself.
-  async send({ checks, ...a }) {
-    if (Array.isArray(checks) && checks.length && typeof a.message === 'string') a = { ...a, message: `${a.message}${reviewRequest(a.message)}` }
-    const host = await useHost()
+  async send({ checks, ...a }, { launch = true, signal, idleSession } = {}) {
+    const host = await useHost({ launch, signal })
+    const reused = host && idleSession ? await idleSession() : null
+    if (reused) {
+      const { cwd, workspace_id, conversation_folder, ...rest } = a
+      a = { ...rest, session_id: reused }
+    }
+    const review = reviewMode()
+    if (Array.isArray(checks) && checks.length && typeof a.message === 'string') a.message += reviewRequest(a.message, review)
     if (a.model != null || a.reasoning_effort != null) {
       if (!host) throw new Error('Choosing a model needs the dsh-baton-host plugin running inside DeepSeek Harness. Nothing was sent; send again without model and reasoning_effort to use the Harness default.')
       // An older plugin would drop model silently and run on the default: ask it first.
-      await hostCall('models').catch((error) => {
+      await hostCall('models', {}, { signal }).catch((error) => {
         if (!/Unknown method: models/.test(error?.message)) throw error
         throw new Error(`The Harness plugin dsh-baton-host ${hostVersion ?? ''} is too old to choose a model; this MCP server is ${VERSION}. Nothing was sent. Update the plugin: Plugins → dsh-baton-host → Uninstall, then Add plugin → dsh-baton-host@${VERSION}, or send without model.`.replace('  ', ' '))
       })
@@ -935,14 +675,15 @@ export const api = {
     // No Harness CLI to run the turn without the app (the Windows app has none on PATH): what
     // is wrong is that Harness is not running, not that a CLI is missing.
     if (!host) { try { dshBin() } catch { throw new Error('DeepSeek Harness is not running, or its dsh-baton-host plugin is switched off: open Harness (Plugins → dsh-baton-host on) and send again.') } }
-    const st = host ? tag('host', await hostCall('send', a)) : tag('headless', await waitForSessionId(startRun(a)))
+    signal?.throwIfAborted()
+    const st = host ? tag('host', await hostCall('send', a, { signal })) : tag('headless', await waitForSessionId(startRun(a)))
     if (st.work_folder && st.session_id) rememberWorkFolder(st.session_id, st.work_folder)
-    evidence.prepare(config.batonHome, { run_id: st.run_id, session_id: st.session_id, cwd: await runFolder(a, st), checks })
-    return st
+    evidence.prepare(config.batonHome, { run_id: st.run_id, session_id: st.session_id, cwd: await runFolder(a, st, host), checks, checks_review: review })
+    return reused ? { ...st, continued_session: reused } : st
   },
   async status({ run_id, session_id, tail = 20 }) {
     if (!run_id && session_id) {
-      if (!(await useHost())) throw new Error('A session\'s status needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+      if (!(await useHost({ launch: false }))) throw new Error('A session\'s status needs the dsh-baton-host plugin running inside DeepSeek Harness.')
       return shaped(await hostCall('status', { session_id }).catch(tooOld('status', 'look at a session by its id')))
     }
     if (!run_id) throw new Error('run_id or session_id is required')
@@ -952,7 +693,7 @@ export const api = {
   // has rounds in it also lists the files changed in the session's folder since the last one.
   async follow({ session_id, until = 'goal', cursor, since_ms, every_s = 600, timeout_s = 300 }) {
     if (!session_id) throw new Error('session_id is required')
-    if (!(await useHost())) throw new Error('Following a session needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+    if (!(await useHost({ launch: false }))) throw new Error('Following a session needs the dsh-baton-host plugin running inside DeepSeek Harness.')
     const st = shaped(await hostCall('follow', { session_id, until, cursor, ...(since_ms ? { since_ms } : {}), every_s, timeout_s }, { timeoutMs: (timeout_s + 15) * 1000 }).catch(tooOld('follow', 'follow a goal')))
     // An older plugin's timed-out call still carries the rounds: they come with the report.
     if (st.timed_out && Array.isArray(st.rounds)) {
@@ -982,26 +723,27 @@ export const api = {
       }
     }
   },
-  async cancel({ run_id, session_id }) {
+  async cancel({ run_id, session_id }, { signal } = {}) {
     if (run_id && !isHostRun(run_id)) return tag('headless', cancelRun(run_id))
-    return tag('host', await hostCall('cancel', { run_id, session_id }, { timeoutMs: 40000 }))
+    await useHost({ signal })
+    return tag('host', await hostCall('cancel', { run_id, session_id }, { timeoutMs: 40000, signal }))
   },
-  async rename_session(a) {
-    if (!(await useHost())) throw new Error('Renaming needs the dsh-baton-host plugin running inside DeepSeek Harness.')
-    return hostCall('rename_session', a)
+  async rename_session(a, { signal } = {}) {
+    if (!(await useHost({ signal }))) throw new Error('Renaming needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+    return hostCall('rename_session', a, { signal })
   },
-  async rename_workspace(a) {
-    if (!(await useHost())) throw new Error('Renaming needs the dsh-baton-host plugin running inside DeepSeek Harness.')
-    return hostCall('rename_workspace', a)
+  async rename_workspace(a, { signal } = {}) {
+    if (!(await useHost({ signal }))) throw new Error('Renaming needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+    return hostCall('rename_workspace', a, { signal })
   },
   async activity({ session_id }) {
-    if (!(await useHost())) throw new Error('Session activity needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+    if (!(await useHost({ launch: false }))) throw new Error('Session activity needs the dsh-baton-host plugin running inside DeepSeek Harness.')
     return hostCall('activity', { session_id })
   },
-  async update_queued(a) {
-    if (!(await useHost())) throw new Error('Changing a queued message needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+  async update_queued(a, { signal } = {}) {
+    if (!(await useHost({ signal }))) throw new Error('Changing a queued message needs the dsh-baton-host plugin running inside DeepSeek Harness.')
     try {
-      return await hostCall('update_queued', a)
+      return await hostCall('update_queued', a, { signal })
     } catch (error) {
       if (!/Unknown method: update_queued/.test(error?.message)) throw error
       throw new Error(`The Harness plugin dsh-baton-host ${hostVersion ?? ''} is too old to change queued messages; this MCP server is ${VERSION}. Update the plugin in Harness: Plugins → dsh-baton-host → Uninstall, then Add plugin → dsh-baton-host@${VERSION}.`.replace('  ', ' '))
@@ -1009,26 +751,27 @@ export const api = {
   },
   // reason and recommend (dsh_answer arguments of 0.6.16 drafts and older clients' memories)
   // are dropped: nothing in them goes to Harness.
-  async answer({ reason: _reason, recommend: _recommend, ...a }) {
-    if (!(await useHost())) throw new Error('Answering a question needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+  async answer({ reason: _reason, recommend: _recommend, ...a }, { signal } = {}) {
+    if (!(await useHost({ signal }))) throw new Error('Answering a question needs the dsh-baton-host plugin running inside DeepSeek Harness.')
     try {
-      return shaped(await hostCall('answer', a))
+      return shaped(await hostCall('answer', a, { signal }))
     } catch (error) {
       if (!/Unknown method: answer/.test(error?.message)) throw error
       throw new Error(`The Harness plugin dsh-baton-host ${hostVersion ?? ''} is too old to answer questions; this MCP server is ${VERSION}. Answer in the Harness window, or update the plugin: Plugins → dsh-baton-host → Uninstall, then Add plugin → dsh-baton-host@${VERSION}.`.replace('  ', ' '))
     }
   },
   // Act on the card a run's reply offered, as its button in Harness does.
-  async card(a) {
-    if (!(await useHost())) throw new Error('Acting on a Harness card needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+  async card(a, { signal } = {}) {
+    if (!(await useHost({ signal }))) throw new Error('Acting on a Harness card needs the dsh-baton-host plugin running inside DeepSeek Harness.')
     try {
-      return await hostCall('card', a)
+      return await hostCall('card', a, { signal })
     } catch (error) {
       if (!/Unknown method: card/.test(error?.message)) throw error
       throw new Error(`The Harness plugin dsh-baton-host ${hostVersion ?? ''} is too old to act on cards; this MCP server is ${VERSION}. Click the card in the Harness window, or update the plugin.`.replace('  ', ' '))
     }
   },
   async list_runs({ limit = 10, session_id } = {}) {
+    // Local run history must remain readable even with Harness closed.
     // An older plugin ignores session_id, so the host's runs are filtered here too.
     const host = (await hostAvailable()) ? tag('host', await hostCall('list_runs', { limit: session_id ? 100 : limit, session_id })).filter((r) => !session_id || r.session_id === session_id) : []
     return [...host, ...tag('headless', listRuns({ limit, session_id }))].sort((x, y) => String(y.started_at).localeCompare(String(x.started_at))).slice(0, limit).map(shaped)

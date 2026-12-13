@@ -2,10 +2,8 @@
 // runs as a child of server.mjs, which starts a fresh one when a newer version is installed.
 import readline from 'node:readline'
 import fs from 'node:fs'
-import path from 'node:path'
 import * as core from './core.mjs'
-import { stableNodePath } from './setup.mjs'
-import { codexConfigPath, readCodexToolTimeout, codexTimeoutNoteFile, codexWaitSeconds, codexConfigReadAt, codexProcessStartedAtAsync } from './register.mjs'
+import { cliCommand, codexConfigPath, readCodexToolTimeout, codexTimeoutNoteFile, codexWaitSeconds, codexConfigReadAt, codexProcessStartedAtAsync } from './register.mjs'
 import { conversationFolder, within, folderId } from './folder.mjs'
 import { threadOf, delivered } from './codex-hook.mjs'
 import { waitingInBackground } from './waiters.mjs'
@@ -98,28 +96,15 @@ const codeModeYield = () => {
 const NO_POLL = 'While waiting, do not check how the run is going: no dsh_status, dsh_session_activity or dsh_read_session, and no looking for its output or logs. Work the user asked you to do meanwhile is different and allowed: reading, reviewing or analysing the project, the target folder included, while dsh_wait runs, without editing files the run may change. If the user adds to or changes the request while you wait, send it at once with dsh_send mode steer and the same session_id (it joins the running turn), then dsh_wait the new run_id instead of the old one: both end together with one result.'
 const INSTRUCTIONS = 'Hands tasks to a local DeepSeek Harness and brings the results back: start with dsh_send.'
 const ARCHIVED = 'Sessions not in dsh_list_sessions are archived or gone: do not look for them on disk.'
-// A shell command that blocks until a run ends and prints its reply. Run in the
-// background by a client that wakes the model when the command exits (Claude Code,
-// Antigravity), it waits without spending any turns. Plain "<node>" "<cli>" wait <id>
-// form runs in POSIX shells and in Git Bash, which Claude Code uses on Windows too.
-// Antigravity on Windows runs PowerShell, where a leading quoted path needs `& ` and
-// env assignments use `$env:VAR='val'; `. Registered on Harness's own binary (no Node.js
-// installed), the command keeps it in Node mode.
-const quote = (p) => `"${p}"`
-const nodeMode = process.versions.electron ? 'ELECTRON_RUN_AS_NODE=1 ' : ''
-const psNodeMode = process.versions.electron ? "$env:ELECTRON_RUN_AS_NODE='1'; " : ''
-const cliCommand = (args) => {
-  const cmd = `${quote(stableNodePath())} ${quote(path.join(core.ROOT, 'src', 'cli.mjs'))} ${args}`
-  return process.platform === 'win32' && isAntigravity() ? `${psNodeMode}& ${cmd}` : `${nodeMode}${cmd}`
-}
-const waitCommand = (runId) => (/^[\w.-]+$/.test(runId ?? '') ? cliCommand(`wait ${runId}`) : undefined)
+const backgroundCommand = (args) => cliCommand(args, { client: core.senderOf(clientName) })
+const waitCommand = (runId) => (/^[\w.-]+$/.test(runId ?? '') ? backgroundCommand(`wait ${runId}`) : undefined)
 // The same for following a session's goal: it ends at the next report.
 // The same wait again from a cursor, for a run whose wait follows its goal (its checks run again at the end).
 const waitOnCommand = (runId, until = 'goal', cursor, everyMin) => (/^[\w.-]+$/.test(runId ?? '')
-  ? cliCommand(`wait ${runId} --until ${until}${/^\d+:\d+$/.test(cursor ?? '') ? ` --cursor ${cursor}` : ''}${everyMin ? ` --every ${everyMin}m` : ''}`)
+  ? backgroundCommand(`wait ${runId} --until ${until}${/^\d+:\d+$/.test(cursor ?? '') ? ` --cursor ${cursor}` : ''}${everyMin ? ` --every ${everyMin}m` : ''}`)
   : undefined)
 const followCommand = (sid, until = 'goal', cursor, everyMin) => (/^[\w.-]+$/.test(sid ?? '')
-  ? cliCommand(`follow ${sid} --until ${until}${/^\d+:\d+$/.test(cursor ?? '') ? ` --cursor ${cursor}` : ''}${everyMin ? ` --every ${everyMin}m` : ''}`)
+  ? backgroundCommand(`follow ${sid} --until ${until}${/^\d+:\d+$/.test(cursor ?? '') ? ` --cursor ${cursor}` : ''}${everyMin ? ` --every ${everyMin}m` : ''}`)
   : undefined)
 // A run in a session with a Harness goal is waited for until the goal stops.
 // A model that wants to change a queued message has to know dsh_update_queued is there: hidden
@@ -162,7 +147,10 @@ async function idleSessionFor(meta, folder) {
   if (!mine || !folder) return null
   const candidates = [...mine].filter(([, v]) => v.folder === folder).sort((x, y) => y[1].at - x[1].at)
   for (const [sid] of candidates) {
-    const st = await core.api.status({ session_id: sid }).catch(() => null)
+    const st = await core.api.status({ session_id: sid }).catch((error) => {
+      if (error.message === `Unknown session: ${sid}`) return null
+      throw error
+    })
     if (!st || st.archived) { mine.delete(sid); continue }
     if (st.busy || st.turn_running || st.bridge_runs?.length || st.needs_input || st.goal?.phase === 'active') continue
     return sid
@@ -333,7 +321,7 @@ const TOOLS = [
     annotations: annotations('List workspaces'),
     description: 'List the DeepSeek Harness workspaces (project folders): id, path, title and session_count. The id is the workspace_id for dsh_send. Read-only. Needs the dsh-baton-host plugin.',
     inputSchema: { type: 'object', properties: {} },
-    run: () => core.api.workspaces(),
+    run: (_, ctx) => core.api.workspaces(ctx),
   },
   {
     name: 'dsh_create_workspace',
@@ -341,7 +329,7 @@ const TOOLS = [
     annotations: annotations('Create workspace', EDIT),
     description: 'Register a folder as a Harness workspace without starting a session (dsh_send with cwd does this too). Creates the folder unless create_dir is false; an already registered folder returns its workspace. Returns id, path, title and created. Needs the dsh-baton-host plugin.',
     inputSchema: { type: 'object', required: ['path'], properties: { path: str('Absolute folder path (~ allowed)'), title: str('Sidebar title; defaults to the folder name'), create_dir: { type: 'boolean', description: 'Create the folder if missing', default: true } } },
-    run: (a) => core.api.create_workspace(a),
+    run: (a, ctx) => core.api.create_workspace(a, ctx),
   },
   {
     name: 'dsh_list_sessions',
@@ -355,7 +343,7 @@ const TOOLS = [
     annotations: annotations('List models'),
     description: 'List the models this DeepSeek Harness can run (provider, model id, name, reasoning efforts) and its default model, to check a name before passing model to dsh_send. Read-only. Needs the dsh-baton-host plugin.',
     inputSchema: { type: 'object', properties: {} },
-    run: () => core.api.models(),
+    run: (_, ctx) => core.api.models(ctx),
   },
   {
     name: 'dsh_read_session',
@@ -367,9 +355,9 @@ const TOOLS = [
   {
     name: 'dsh_send',
     annotations: annotations('Send message', hints(false, false, false)),
-    description: 'Hand a task to DeepSeek Harness, or continue a session: returns at once with a run_id and a hint saying how to wait for the reply; follow it. Call it directly, no need to list anything first. A new session starts in the folder this conversation works in, or in cwd or workspace_id (a new cwd is registered first); session_id continues that session. Without session_id, a task for a folder where this conversation already has an idle Harness session continues that session, so it keeps the earlier context (continued_session in the result says so; new_session: true starts a fresh one); a busy session is never reused, so parts sent in parallel still get a session each. message arrives verbatim as a user message, and Harness does not see this conversation: make it self-contained, in the user\'s language, the full, explicit spec, asking for tests that cover each requirement. Keep a leading /goal (it sets a Harness goal) and the user\'s goal text as written. For a large task, write a concrete spec (goal, modules and the files each owns, level of detail, acceptance criteria) rather than passing the user\'s words on, and send independent parts to separate sessions in parallel, each owning its own files; wait for them together as each send\'s hint says, review each as it returns and send its fixes at once. With checks, a short request for a sub-agent review table is appended. To a busy session, mode followup queues the message and steer adds it to the running turn; left out, the Harness setting decides.',
+    description: 'Hand a task to DeepSeek Harness, or continue a session: returns at once with a run_id and a hint saying how to wait for the reply; follow it. Call it directly, no need to list anything first. A new session starts in the folder this conversation works in, or in cwd or workspace_id (a new cwd is registered first); session_id continues that session. Without session_id, a task for a folder where this conversation already has an idle Harness session continues that session, so it keeps the earlier context (continued_session in the result says so; new_session: true starts a fresh one); a busy session is never reused, so parts sent in parallel still get a session each. message arrives verbatim as a user message, and Harness does not see this conversation: make it self-contained, in the user\'s language, the full, explicit spec, asking for tests that cover each requirement. Keep a leading /goal (it sets a Harness goal) and the user\'s goal text as written. For a large task, write a concrete spec (goal, modules and the files each owns, level of detail, acceptance criteria) rather than passing the user\'s words on, and send independent parts to separate sessions in parallel, each owning its own files; wait for them together as each send\'s hint says, review each as it returns and send its fixes at once. With checks, a sub-agent review table is requested by default. To a busy session, mode followup queues the message and steer adds it to the running turn; left out, the Harness setting decides.',
     inputSchema: { type: 'object', required: ['message'], properties: { message: str('The task or reply to send'), session_id: str('Existing session to continue'), new_session: { type: 'boolean', description: 'Start a new session even though this conversation has an idle session in that folder: only for an unrelated task, or one that must not see the earlier work' }, cwd: str('Workspace folder for a new session; leave out to use the folder this conversation works in'), workspace_id: str('Harness workspace for a new session (from dsh_list_workspaces)'), mode: { type: 'string', enum: ['followup', 'steer'], description: "followup queues after the current turn; steer injects into a running turn. Omit to follow Harness's busy-send setting" }, model: str('Only when the user names a model for this run (e.g. "DeepSeek-V4 Pro"); else the session keeps its own; a new one takes the plugin page\'s default. Matched ignoring case, spaces, hyphens and a leading DeepSeek; no match or several fails the send with the list (provider/model picks one). Sets this session only'), team: { type: 'boolean', description: 'Only when the user asks for Agent Teams: true turns them on for this session, false off' }, reasoning_effort: str('Only when the user names a reasoning effort, e.g. high; one of the efforts dsh_list_models shows for the model'), checks: { type: 'array', items: { type: 'string' }, description: 'The project\'s own test commands, e.g. npm test, or python -m pytest (a bare pytest is often not on PATH, on Windows especially); never check scripts you write yourself. dsh-baton runs them in the folder when the run ends and returns exit codes and the last output lines as evidence.' } } },
-    run: async (a, { meta } = {}) => {
+    run: async (a, { meta, signal } = {}) => {
       // A new session goes to this conversation's folder unless the call names another one;
       // a different folder is allowed but said back, so a wrong guess does not go unnoticed.
       const client = core.senderOf(clientName)
@@ -391,14 +379,15 @@ const TOOLS = [
       const args = { ...given, ...(filled ? { cwd: here } : {}), ...(here && !a.workspace_id ? { conversation_folder: here } : {}) }
       // A new task for a folder this conversation already has an idle session in continues it.
       const folderOf = a.session_id ? null : folderKey(args)
-      const reused = a.session_id || fresh ? null : await idleSessionFor(meta, folderOf)
-      const { cwd: _cwd, workspace_id: _ws, conversation_folder: _cf, ...rest } = args
-      const sent = await core.api.send({ ...(reused ? { ...rest, session_id: reused } : args), sender: core.senderOf(core.setting('SENDER') || clientName) })
+      const idleSession = a.session_id || fresh ? null : () => idleSessionFor(meta, folderOf)
+      const sender = core.senderOf(core.setting('SENDER') || clientName)
+      const sent = await core.api.send({ ...args, sender }, { signal, idleSession })
+      const reused = sent.continued_session
       rememberSession(meta, sent.session_id, folderOf)
       // Only when it waits behind a turn (queued_behind; a plugin before 0.6.14 says only
       // other_active_runs): every run starts out queued until Harness takes its prompt.
       const behind = a.session_id && sent.state === 'queued' && sent.mode === 'followup' && (sent.queued_behind || sent.other_active_runs?.length)
-      const continued = reused ? { continued_session: reused, session_note: `Continued session ${reused}, which this conversation used for this folder before and which is idle now, so Harness keeps that context. For an unrelated task that must not see the earlier work, send with new_session: true.` } : {}
+      const continued = reused ? { session_note: `Continued session ${reused}, which this conversation used for this folder before and which is idle now, so Harness keeps that context. For an unrelated task that must not see the earlier work, send with new_session: true.` } : {}
       const st = { ...sent, ...(reused ? {} : folder), ...continued, ...(behind ? { queue_hint: QUEUE_HINT() } : {}) }
       // Codex has no wake-on-exit for shell commands: offered wait_command, it runs it in a
       // terminal and polls that, so it gets dsh_wait only.
@@ -512,8 +501,8 @@ const TOOLS = [
         },
       },
     },
-    run: async (a) => {
-      const st = await core.api.answer(a)
+    run: async (a, ctx) => {
+      const st = await core.api.answer(a, ctx)
       if (st.submitted === false && st.hint) return st
       return { ...st, hint: a.run_id ? 'Then wait for the run again.' : 'Then call dsh_wait again as before (the same run_id or session_id), with the same until and the last cursor.' }
     },
@@ -533,7 +522,7 @@ const TOOLS = [
         custom_location: str('For create: the user\'s own words for where the page goes, instead of slot'),
       },
     },
-    run: (a) => core.api.card(a),
+    run: (a, ctx) => core.api.card(a, ctx),
   },
   {
     name: 'dsh_rename_session',
@@ -541,7 +530,7 @@ const TOOLS = [
     annotations: annotations('Rename session', EDIT),
     description: 'Set the title of a Harness session; nothing else changes. Returns session_id and title.',
     inputSchema: { type: 'object', required: ['session_id', 'title'], properties: { session_id: str('Session id from dsh_list_sessions'), title: str('New title; surrounding spaces are trimmed and it must not be empty') } },
-    run: (a) => core.api.rename_session(a),
+    run: (a, ctx) => core.api.rename_session(a, ctx),
   },
   {
     name: 'dsh_rename_workspace',
@@ -549,7 +538,7 @@ const TOOLS = [
     annotations: annotations('Rename workspace', EDIT),
     description: 'Set the sidebar title of a workspace, by workspace_id or path; the folder is not renamed. Returns id, path and title.',
     inputSchema: { type: 'object', required: ['title'], properties: { workspace_id: str('Workspace id from dsh_list_workspaces'), path: str('Workspace folder, used when workspace_id is not given'), title: str('New title; surrounding spaces are trimmed and it must not be empty') } },
-    run: (a) => core.api.rename_workspace(a),
+    run: (a, ctx) => core.api.rename_workspace(a, ctx),
   },
   {
     name: 'dsh_session_activity',
@@ -564,7 +553,7 @@ const TOOLS = [
     annotations: annotations('Cancel session work', hints(false, true, true)),
     description: () => `Stop everything a session is doing (turn, sub-agents, background jobs, reminders), by run_id or session_id; the session is kept. Messages queued in it are dropped too (removed_from_queue); to drop one queued message use dsh_update_queued${listsHidden() ? '' : ' (via dsh_call)'}. Safe to repeat. Returns still_busy, activity and removed_from_queue.`,
     inputSchema: { type: 'object', properties: { run_id: str('Run id from dsh_send; stops the session that run belongs to'), session_id: str('Session id, to stop work dsh-baton did not start') } },
-    run: (a) => core.api.cancel(a),
+    run: (a, ctx) => core.api.cancel(a, ctx),
   },
   {
     name: 'dsh_update_queued',
@@ -572,7 +561,7 @@ const TOOLS = [
     annotations: annotations('Change queued message', hints(false, true, false)),
     description: 'Change a dsh_send message still queued behind a running turn: edit replaces its text, remove deletes it, steer sends it into the running turn now. Only while its run is queued.',
     inputSchema: { type: 'object', required: ['run_id', 'action'], properties: { run_id: str('Run id from dsh_send of the queued message'), action: { type: 'string', enum: ['edit', 'remove', 'steer'], description: 'edit replaces the text, remove deletes the message, steer sends it into the running turn now' }, message: str('New text for action edit (plain text, not empty)') } },
-    run: (a) => core.api.update_queued(a),
+    run: (a, ctx) => core.api.update_queued(a, ctx),
   },
   {
     name: 'dsh_list_runs',

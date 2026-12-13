@@ -175,7 +175,7 @@ export function changedSince(dir, sinceMs, { max = 20 } = {}) {
   }
 }
 
-export function prepare(home, { run_id, session_id = null, cwd, checks }) {
+export function prepare(home, { run_id, session_id = null, cwd, checks, checks_review }) {
   if (!run_id || !cwd || !fs.existsSync(cwd)) return
   try {
     fs.mkdirSync(path.join(home, 'evidence'), { recursive: true, mode: 0o700 })
@@ -184,7 +184,7 @@ export function prepare(home, { run_id, session_id = null, cwd, checks }) {
     fs.writeFileSync(beforeOf(file), JSON.stringify(snapshot(cwd)), { mode: 0o600 })
     const head = git(cwd, ['rev-parse', 'HEAD'])?.trim()
     const trees = listWorktrees(cwd)
-    fs.writeFileSync(file, JSON.stringify({ cwd, session_id, checks: list, at: Date.now(), ...(head ? { git_head: head } : {}), ...(trees ? { worktrees_before: trees } : {}) }), { mode: 0o600 })
+    fs.writeFileSync(file, JSON.stringify({ cwd, session_id, checks: list, checks_review, at: Date.now(), ...(head ? { git_head: head } : {}), ...(trees ? { worktrees_before: trees } : {}) }), { mode: 0o600 })
     // Keep the folder small: the 50 newest runs (with their snapshots).
     const dir = path.join(home, 'evidence')
     const old = fs.readdirSync(dir).filter((n) => !isBefore(n)).map((n) => ({ n, t: fs.statSync(path.join(dir, n)).mtimeMs })).sort((a, b) => b.t - a.t).slice(50)
@@ -331,6 +331,7 @@ export function collect(home, runId) {
     changes: { created, modified, deleted, ...(after.truncated || snap.truncated ? { truncated: true } : {}) },
     ...(worktrees.length ? { worktrees, ...(checks.length ? { checks_folder: checksCwd } : {}) } : {}),
     ...(overlapping.length ? { same_folder_runs: overlapping } : {}),
+    ...(checks.length && rec.checks_review ? { checks_review: rec.checks_review } : {}),
     ...(checks.length ? { checks, all_checks_passed: checks.every((c) => c.passed) } : {}),
   }
   try {

@@ -33,7 +33,7 @@ function upgrade(root, version, { probe = true, broken = false } = {}) {
 
 function start(root, env = {}) {
   const proc = spawn(process.execPath, [path.join(root, 'src', 'server.mjs')], {
-    env: { ...process.env, DSH_BATON_BACKEND: 'host', DSH_BATON_SOCKET: path.join(os.tmpdir(), 'dshb-missing.sock'), ...env },
+    env: { ...process.env, DSH_BATON_BACKEND: 'host', DSH_BATON_LAUNCH_WAIT_S: '0', DSH_BATON_SOCKET: path.join(os.tmpdir(), 'dshb-missing.sock'), ...env },
   })
   const waiting = new Map()
   const notes = []

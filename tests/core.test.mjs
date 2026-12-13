@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import net from 'node:net'
+import { Duplex } from 'node:stream'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
@@ -13,6 +14,7 @@ process.env.DSH_HOME = path.join(home, 'dsh')
 process.env.DSH_BATON_SOCKET = path.join(home, 's.sock')
 process.env.DSH_BATON_HOME = path.join(home, 'bridge')
 process.env.DSH_BATON_ACCOUNT = '0'
+process.env.DSH_BATON_LAUNCH_WAIT_S = '0'
 // A fake `dsh` that announces a session, then works for a while.
 const fakeScript = path.join(home, 'fake-dsh')
 fs.writeFileSync(fakeScript, `#!${process.execPath}
@@ -57,7 +59,7 @@ test('hostCall returns the result of a normal reply', async () => {
   server.close()
 })
 
-test('session reader decodes appended frames and skips false frame starts', () => {
+function sessionSample() {
   const dir = path.join(process.env.DSH_HOME, 'sessions', '--w--', 'session-x')
   fs.mkdirSync(dir, { recursive: true })
   const line = (o) => JSON.stringify(o) + '\n'
@@ -69,6 +71,10 @@ test('session reader decodes appended frames and skips false frame starts', () =
   // Junk that contains the zstd magic bytes but is not a frame.
   const junk = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02])
   fs.writeFileSync(path.join(dir, 'session.v4.jsonl.zstd'), Buffer.concat([frames[0], junk, frames[1], frames[2]]))
+}
+
+test('session reader decodes appended frames and skips false frame starts', () => {
+  sessionSample()
   const s = core.readSession({ session_id: 'session-x' })
   assert.equal(s.cwd, '/w')
   assert.deepEqual(s.messages.map((m) => m.text), ['hello', 'hi'])
@@ -302,4 +308,199 @@ test('a reply that offered a Harness card says so in the hint: the user decides,
   // Acted on already, or replaced: nothing to ask.
   assert.doesNotMatch(core.endedHint({ state: 'completed', card: { ...card, state: 'creating', choices: ['cancel'] } }), /offered a card/)
   assert.doesNotMatch(core.endedHint({ state: 'completed' }), /offered a card/)
+})
+
+// Exercise the socket protocol without binding a port or starting the desktop app.
+function plugin(t, launch) {
+  const saved = { ...process.env }
+  t.after(() => {
+    for (const key of ['DSH_BATON_BACKEND', 'DSH_BATON_LAUNCH_WAIT_S', 'DSH_BATON_CHECKS_REVIEW', 'DSH_BATON_HOME']) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  })
+  delete process.env.DSH_BATON_BACKEND
+  process.env.DSH_BATON_LAUNCH_WAIT_S = '0.2'
+  const host = { error: 'ENOENT', requests: [], launch: t.mock.method(core.config, 'launchHarness', launch) }
+  t.mock.method(core.config, 'harnessRunning', () => host.running)
+  t.mock.method(net, 'connect', () => {
+    const socket = new Duplex({
+      read() {},
+      write(chunk, encoding, done) {
+        const req = JSON.parse(String(chunk))
+        host.requests.push(req)
+        const result = req.method === 'ping' ? { version: core.VERSION }
+          : req.method === 'send' ? { run_id: 'hrun-' + host.requests.length, state: 'queued' }
+          : req.method === 'wait' ? { run_id: req.params.run_id, state: 'completed' } : []
+        this.push(JSON.stringify({ id: req.id, result }) + '\n')
+        done()
+      },
+    })
+    queueMicrotask(() => {
+      if (host.error) socket.destroy(Object.assign(new Error(host.error), { code: host.error }))
+      else socket.emit('connect')
+    })
+    return socket
+  })
+  return host
+}
+
+test('auto waits for the plugin, shares one launch and does not relaunch during startup', async (t) => {
+  const host = plugin(t, async () => {
+    setTimeout(() => { host.error = null }, 10)
+    return true
+  })
+  const [sent, models] = await Promise.all([core.api.send({ message: 'hello' }), core.api.models()])
+  assert.equal(sent.backend, 'host')
+  assert.deepEqual(models, [])
+  assert.equal(host.requests.filter((r) => r.method === 'send').length, 1)
+  host.running = true
+  host.error = 'ENOENT'
+  setTimeout(() => { host.error = null }, 10)
+  await core.api.workspaces()
+  assert.equal(host.launch.mock.callCount(), 1)
+  host.running = false
+  host.error = 'ENOENT'
+  const next = await core.api.send({ message: 'continue', cwd: home }, {
+    idleSession: async () => {
+      assert.equal(host.error, null)
+      return 'session-x'
+    },
+  })
+  assert.equal(host.launch.mock.callCount(), 2)
+  assert.equal(next.continued_session, 'session-x')
+  assert.deepEqual(host.requests.find((r) => r.params.message === 'continue').params, { session_id: 'session-x', message: 'continue' })
+})
+
+test('cancelling one caller during launch leaves the other send intact', async (t) => {
+  const abort = new AbortController()
+  const host = plugin(t, async () => {
+    abort.abort()
+    host.error = null
+    return true
+  })
+  const options = { signal: abort.signal }
+  await Promise.all([
+    assert.rejects(core.api.send({ message: 'stop' }, options), { name: 'AbortError' }),
+    assert.rejects(core.api.create_workspace({ path: home }, options), { name: 'AbortError' }),
+    core.api.send({ message: 'go' }),
+  ])
+  assert.equal(host.launch.mock.callCount(), 1)
+  assert.deepEqual(host.requests.filter((r) => r.method !== 'ping').map((r) => r.params), [{ message: 'go' }])
+})
+
+test('Windows recognises the desktop without a title and excludes Electron children and scripts', async () => {
+  const { windowsDesktopProcess } = await import('../src/harness.mjs')
+  const exe = '"C:\\应用\\DeepSeek Harness.exe"'
+  assert.ok(windowsDesktopProcess(exe))
+  assert.ok(windowsDesktopProcess(exe + ' --hidden'))
+  assert.ok(!windowsDesktopProcess(exe + ' --type=renderer'))
+  assert.ok(!windowsDesktopProcess(exe + ' "C:\\my folder\\server.mjs"'))
+  assert.ok(!windowsDesktopProcess(exe + ' bin.js headless'))
+})
+
+test('host reports a started app with a silent plugin and sends nothing', async (t) => {
+  const host = plugin(t, async () => true)
+  process.env.DSH_BATON_BACKEND = 'host'
+  process.env.DSH_BATON_LAUNCH_WAIT_S = '0.04'
+  await assert.rejects(core.api.send({ message: 'hello' }), /Harness started, but the dsh-baton-host plugin did not answer.*Plugins.*Nothing was sent.*DSH_BATON_BACKEND=headless/)
+  assert.equal(host.launch.mock.callCount(), 1)
+  assert.deepEqual(host.requests, [])
+})
+
+test('auto reports a missing app instead of running a headless turn', async (t) => {
+  const host = plugin(t, async () => false)
+  await assert.rejects(core.api.send({ cwd: home, message: 'hello' }), /DeepSeek Harness could not be started.*Nothing was sent.*DSH_BATON_BACKEND=headless/)
+  assert.equal(host.launch.mock.callCount(), 1)
+})
+
+test('a zero launch wait requires an already running plugin', async (t) => {
+  const host = plugin(t, async () => false)
+  process.env.DSH_BATON_LAUNCH_WAIT_S = '0'
+  await assert.rejects(core.api.workspaces(), /not reachable.*LAUNCH_WAIT_S=0.*DSH_BATON_BACKEND=headless/)
+  assert.equal(host.launch.mock.callCount(), 0)
+})
+
+test('a refused socket with no file transport keeps its permission error', async (t) => {
+  const host = plugin(t, async () => false)
+  process.env.DSH_BATON_HOME = fakeScript // a file, so rpc/ cannot be created
+  for (host.error of ['EPERM', 'EACCES']) {
+    await assert.rejects(core.api.send({ message: 'hello' }), { code: host.error, message: /may not connect to Harness/ })
+  }
+  assert.equal(host.launch.mock.callCount(), 0)
+})
+
+test('waiting for a run or following a goal leaves a closed app closed', async (t) => {
+  const host = plugin(t, async () => false)
+  assert.equal((await core.api.wait({ run_id: 'hrun-offline', timeout_s: 0 })).harness_down, true)
+  await assert.rejects(core.api.follow({ session_id: 'session-offline' }), { hostDown: true })
+  sessionSample()
+  await assert.rejects(core.api.read_session({ session_id: 'session-offline' }), /Unknown session/)
+  const sessions = await core.api.list_sessions({})
+  assert.ok(Array.isArray(sessions))
+  const sample = sessions.find((s) => s.session_id === 'session-x')
+  assert.equal(sample.cwd, '/w')
+  const session = await core.api.read_session({ session_id: sample.session_id })
+  assert.deepEqual(session.messages.map((m) => m.text), ['hello', 'hi'])
+  assert.equal(host.launch.mock.callCount(), 0)
+})
+
+test('explicit headless runs the fake CLI and its run stays readable in every mode', async (t) => {
+  const host = plugin(t, async () => false)
+  process.env.DSH_BATON_BACKEND = 'headless'
+  const cwd = fs.mkdtempSync(path.join(home, 'w-'))
+  const { run_id, backend, session_id } = await core.api.send({ message: 'hello', cwd })
+  assert.equal(backend, 'headless')
+  assert.equal(session_id, 'session-fake')
+  await core.api.cancel({ run_id })
+  for (const mode of ['auto', 'host', 'headless']) {
+    process.env.DSH_BATON_BACKEND = mode
+    assert.equal((await core.api.wait({ run_id, timeout_s: 10 })).state, 'cancelled')
+    assert.equal((await core.api.status({ run_id })).backend, 'headless')
+    assert.ok((await core.api.list_runs()).some((run) => run.run_id === run_id && run.backend === 'headless'))
+  }
+  assert.equal(host.launch.mock.callCount(), 0)
+})
+
+test('a running plugin receives the selected review request in both languages without a launch', async (t) => {
+  const host = plugin(t, async () => false)
+  host.error = null
+  for (const message of ['build it', '写代码']) {
+    const send = async (mode) => {
+      if (mode) process.env.DSH_BATON_CHECKS_REVIEW = mode
+      else delete process.env.DSH_BATON_CHECKS_REVIEW
+      await core.api.send({ message, checks: ['node --version'] })
+      return host.requests.at(-1).params.message
+    }
+    const original = await send()
+    assert.equal(await send('subagent'), original)
+    const chinese = message === '写代码'
+    assert.match(original, chinese ? /启动一个只读子代理/ : /start a read-only sub-agent/)
+    const self = await send('self')
+    assert.match(self, chinese ? /自己对照/ : /check it yourself/)
+    assert.doesNotMatch(self, /子代理|sub-agent/)
+    const table = chinese ? '需求 | 是否满足' : 'requirement | met'
+    assert.ok(original.includes(table))
+    assert.ok(self.endsWith(original.slice(original.indexOf(table))))
+    assert.equal(await send('none'), message)
+  }
+  assert.equal(host.launch.mock.callCount(), 0)
+})
+
+test('both wait hints follow the review mode saved with the send', async (t) => {
+  const host = plugin(t, async () => false)
+  host.error = null
+  const cwd = fs.mkdtempSync(path.join(home, 'checks-'))
+  process.env.DSH_BATON_CHECKS_REVIEW = 'none'
+  const { run_id } = await core.api.send({ message: 'build', cwd, checks: ['node --version'] })
+  delete process.env.DSH_BATON_CHECKS_REVIEW
+  const result = await core.api.wait({ run_id })
+  assert.equal(result.evidence.checks_review, 'none')
+  const checked = core.endedHint(result)
+  assert.equal(core.waitResult(result).hint, checked)
+  assert.match(checked, /evidence\.checks alone/)
+  assert.match(checked, /send all failures back/)
+  const plain = core.endedHint({ evidence: { changes: {} } })
+  assert.match(plain, /sent without checks/)
+  assert.doesNotMatch(checked + plain, /review table|rows marked/)
 })

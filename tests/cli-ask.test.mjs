@@ -131,6 +131,19 @@ const GOAL = { phase: 'active', activation: 'armed', rounds_started: 2, max_roun
 const CARD = { call_id: 'c9', kind: 'official_plugin', title: 'Voice', brief: 'b', details: {}, state: 'offered', choices: ['enable', 'not_now'] }
 const goalRun = { run_id: 'hrun-g', state: 'completed', session_id: 'ses-g', final_text: 'stage one', started_at: new Date().toISOString(), goal: GOAL, card: CARD }
 
+test('wait and follow keep PowerShell on the next progress report', async () => {
+  await withHost((req) => req.method === 'wait' ? goalRun
+    : req.method === 'follow' ? { session_id: 'ses-g', state: 'report', until: req.params.until, goal: GOAL, cursor: '1:5' } : null, async (run) => {
+    for (const command of ['wait hrun-g', 'follow ses-g']) {
+      const r = await run([...command.split(' '), '--shell', 'powershell', '--until', 'turn', '--every', '10m'])
+      assert.equal(r.code, 0, r.err)
+      const next = JSON.parse(r.out).follow_command
+      assert.match(next, /^& '.+' '.+cli\.mjs' /)
+      assert.ok(next.endsWith(` ${command} --until turn --cursor 1:5 --every 600s --shell powershell`))
+    }
+  })
+})
+
 test('ask through a goal: a later round\'s question is answered by session, and the run\'s card is kept', async () => {
   const question = { question_id: 'q1', count: 1, questions: [{ id: 'q1', text: 'Which database?' }] }
   await withHost((req) => req.method === 'send' ? { run_id: 'hrun-g', session_id: 'ses-g', state: 'queued' }

@@ -10,6 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
+import { tomlStatements } from './codex-toml.mjs'
 import { batonHome } from '../host/lib/socket.js'
 
 export const NAME = 'dsh-baton'
@@ -27,33 +28,45 @@ export const antigravityConfigPath = (env = process.env, home = os.homedir()) =>
   path.join(home, '.gemini', 'config', 'mcp_config.json')
 const antigravityPresent = (home) => fs.existsSync(path.join(home, '.gemini', 'antigravity'))
 
-// ~/.claude.json: the top-level "mcpServers" map is Claude Code's user scope.
-export function editClaudeConfig(text, entry) {
-  const cfg = text.trim() ? JSON.parse(text) : {}
-  const servers = { ...(cfg.mcpServers ?? {}) }
+// setting() in host/lib/socket.js reads the new spelling first. In
+// particular an explicit headless backend survives the upgrade.
+function envName(key) {
+  return key.replace(/^DSH_BRIDGE_(BACKEND|HOME|SOCKET|ACCOUNT|PATCHES|SENDER|WAIT_S|LAUNCH_WAIT_S|CHECKS_REVIEW|AUTO_REGISTER)$/, 'DSH_BATON_$1')
+}
+
+function migratedEnv(env = {}) {
+  return Object.fromEntries(Object.entries(env).map(([key, value]) => {
+    const name = envName(key)
+    return [name, env[name] ?? value]
+  }))
+}
+
+function editJsonConfig(text, entry, claude) {
+  const json = text.replace(/^\uFEFF/, '')
+  const cfg = json.trim() ? JSON.parse(json) : {}
+  const servers = { ...cfg.mcpServers }
+  if (!entry && !claude && !(NAME in servers)) return text
+  if (entry) {
+    const old = servers[OLD_NAME]
+    const current = servers[NAME]
+    const server = { ...old, ...current, command: entry.command, args: entry.args }
+    if (claude) {
+      server.type = 'stdio'
+      for (const key of ['url', 'headers', 'headersHelper', 'oauth', 'sseUrl', 'wsUrl']) delete server[key]
+    }
+    const env = { ...entry.env, ...migratedEnv(old?.env), ...migratedEnv(current?.env) }
+    if (entry.env?.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = entry.env.ELECTRON_RUN_AS_NODE
+    else delete env.ELECTRON_RUN_AS_NODE
+    if (claude || Object.keys(env).length) server.env = env
+    else delete server.env
+    servers[NAME] = server
+  } else delete servers[NAME]
   delete servers[OLD_NAME]
-  if (entry) servers[NAME] = { type: 'stdio', command: entry.command, args: entry.args, env: entry.env ?? {} }
-  else delete servers[NAME]
   return JSON.stringify({ ...cfg, mcpServers: servers }, null, 2) + '\n'
 }
 
-// Antigravity's mcp_config.json: the same "mcpServers" map, without Claude Code's "type".
-// It starts the server once, when Antigravity starts, so a new entry needs a restart of it.
-// Antigravity never had the old dsh-bridge entry, so only our own is touched; a file with
-// nothing of ours to remove stays as it is (or absent).
-export function editAntigravityConfig(text, entry) {
-  // A file saved by an editor that writes a byte order mark is still JSON.
-  const json = text.replace(/^\uFEFF/, '')
-  const cfg = json.trim() ? JSON.parse(json) : {}
-  const servers = { ...(cfg.mcpServers ?? {}) }
-  if (!entry && !(NAME in servers)) return text
-  if (entry) {
-    // Keys of the user's own (such as "disabled") stay; ours are set afresh.
-    const { env: _env, ...kept } = servers[NAME] ?? {}
-    servers[NAME] = { ...kept, command: entry.command, args: entry.args, ...(entry.env && Object.keys(entry.env).length ? { env: entry.env } : {}) }
-  } else delete servers[NAME]
-  return JSON.stringify({ ...cfg, mcpServers: servers }, null, 2) + '\n'
-}
+export const editClaudeConfig = (text, entry) => editJsonConfig(text, entry, true)
+export const editAntigravityConfig = (text, entry) => editJsonConfig(text, entry, false)
 
 export function readClaudeEntry(text) {
   const json = text.replace(/^\uFEFF/, '')
@@ -62,10 +75,13 @@ export function readClaudeEntry(text) {
   return { command: e.command, args: e.args ?? [], ...(e.env && Object.keys(e.env).length ? { env: e.env } : {}) }
 }
 
-const tomlString = (s) => (/['\n\r]/.test(s) ? JSON.stringify(s) : `'${s}'`)
+const tomlString = (s) => (/['\x00-\x1f\x7f]/.test(s) ? JSON.stringify(s).replace(/\x7f/g, '\\u007f') : `'${s}'`)
+const tomlKey = (s) => /^[\w-]+$/.test(s) ? s : tomlString(s)
+const tomlLines = (text) => tomlStatements(text).map((row) => row.raw)
 // Our own table and its sub-tables ([mcp_servers.dsh-baton], [mcp_servers.dsh-baton.env], …),
 // under the current name or the one before the rename.
-const OWN_TABLE = /^\s*\[\s*mcp_servers\s*\.\s*(["']?)dsh-(?:baton|bridge)\1\s*(?:\.[^\]]*)?\]\s*(?:#.*)?$/
+const OWN_TABLE = /^\s*\[\s*mcp_servers\s*\.\s*(["']?)dsh-(baton|bridge)\1\s*(?:\.\s*([^\]]+?))?\s*\]\s*(?:#.*)?$/
+const ENV_TABLE = /^(["']?)env\1$/
 const ANY_TABLE = /^\s*\[/
 
 // Codex stops an MCP tool call after 300 s unless the server's table sets tool_timeout_sec.
@@ -86,7 +102,8 @@ function ownMainTable(lines) {
 
 // tool_timeout_sec in [mcp_servers.dsh-baton], in seconds, or null.
 export function readCodexToolTimeout(text) {
-  const lines = String(text ?? '').split(/\r?\n/)
+  let lines
+  try { lines = tomlLines(text ?? '') } catch { return null }
   const t = ownMainTable(lines)
   if (!t) return null
   for (const l of lines.slice(...t)) {
@@ -100,7 +117,7 @@ export function readCodexToolTimeout(text) {
 // Adds tool_timeout_sec to an existing [mcp_servers.dsh-baton] that has none (entries
 // written before it existed); a value already there, the user's own, is kept.
 export function addCodexToolTimeout(text) {
-  const lines = String(text ?? '').split(/\r?\n/)
+  const lines = tomlLines(text ?? '')
   const t = ownMainTable(lines)
   if (!t || lines.slice(...t).some((l) => HAS_TIMEOUT.test(l))) return text
   let at = t[1]
@@ -119,7 +136,7 @@ const HAS_CWD = /^\s*(["']?)cwd\1\s*=/
 
 // The cwd line in [mcp_servers.dsh-baton], as written, or null.
 function ownCwdLine(text) {
-  const lines = String(text ?? '').split(/\r?\n/)
+  const lines = tomlLines(text ?? '')
   const t = ownMainTable(lines)
   return t ? lines.slice(...t).find((l) => HAS_CWD.test(l))?.trim() ?? null : null
 }
@@ -128,7 +145,7 @@ function ownCwdLine(text) {
 // existed), right under the table's header: the one line sure to be whole (args may span
 // lines, or be missing). A cwd already there, the user's own, is kept.
 export function addCodexCwd(text, home = os.homedir()) {
-  const lines = String(text ?? '').split(/\r?\n/)
+  const lines = tomlLines(text ?? '')
   const t = ownMainTable(lines)
   if (!t || ownCwdLine(text)) return text
   lines.splice(t[0] + 1, 0, `cwd = ${tomlString(home)}`)
@@ -239,48 +256,120 @@ export function codexWaitSeconds({ value, since, prev = null }, started) {
   return started && since && started > since ? now : Math.min(now, shortWait(prev))
 }
 
-// ~/.codex/config.toml: replace any earlier dsh-baton tables with one fresh table at the
-// end, with cwd (see addCodexCwd) and tool_timeout_sec (see CODEX_TOOL_TIMEOUT_S); a cwd or
-// a tool_timeout_sec the user set is kept.
+const TOML_STRING = String.raw`'[^'\n]*'|"(?:[^"\\\n]|\\.)*"`
+
+// Keep complete assignments and comments. Merge the two names by key, even
+// when one entry uses dotted env keys and the other uses an inline table.
 export function editCodexConfig(text, entry, home = os.homedir()) {
-  const timeout = readCodexToolTimeout(text) ?? CODEX_TOOL_TIMEOUT_S
-  const cwd = ownCwdLine(text) ?? `cwd = ${tomlString(home)}`
   const kept = []
-  let skipping = false
-  for (const line of text.split(/\r?\n/)) {
-    if (OWN_TABLE.test(line)) skipping = true
-    // The hook's marker line heads the hook block that follows, not our table before it.
-    else if (ANY_TABLE.test(line) || line === HOOK_MARK) skipping = false
-    if (!skipping) kept.push(line)
+  const tables = new Map()
+  const section = (path) => {
+    const id = JSON.stringify(path)
+    if (!tables.has(id)) tables.set(id, { path, rows: new Map(), comment: '' })
+    return tables.get(id)
   }
-  let out = kept.join('\n').replace(/\s+$/, '')
-  if (entry) {
-    out += `${out ? '\n\n' : ''}[mcp_servers.${NAME}]\ncommand = ${tomlString(entry.command)}\nargs = [${entry.args.map(tomlString).join(', ')}]\n${cwd}\ntool_timeout_sec = ${timeout}`
-    const env = Object.entries(entry.env ?? {})
-    if (env.length) out += `\n\n[mcp_servers.${NAME}.env]\n${env.map(([k, v]) => `${k} = ${tomlString(v)}`).join('\n')}`
+  const main = section([])
+  const env = section(['env'])
+  function keep(table, key, raw, priority) {
+    const id = key ? JSON.stringify(key) : Symbol()
+    if ((table.rows.get(id)?.priority ?? -1) <= priority) table.rows.set(id, { raw, priority })
   }
+  function variable(key, row, priority) {
+    const name = envName(key)
+    if (name === 'ELECTRON_RUN_AS_NODE') return
+    const suffix = row.comment ? ' ' + row.comment : ''
+    keep(env, [name], `${tomlKey(name)} = ${row.value}${suffix}`, priority + Number(key === name))
+  }
+  let table, priority, scope = []
+  for (const row of tomlStatements(text)) {
+    if (row.table || row.raw === HOOK_MARK) {
+      scope = row.table ?? []
+      table = null
+      if (scope[0] === 'mcp_servers' && [NAME, OLD_NAME].includes(scope[1])) {
+        if (row.array) throw new Error('Cannot edit an array of Codex server tables')
+        table = section(scope.slice(2))
+        priority = scope[1] === NAME ? 2 : 0
+        if (!table.placed) kept.push(table)
+        table.placed = true
+        if (priority || !table.comment) table.comment = row.comment
+        continue
+      }
+    }
+    if (!table) {
+      const path = row.key && [...scope, ...row.key]
+      if (path?.[0] === 'mcp_servers' && (path.length === 1 || [NAME, OLD_NAME].includes(path[1]))) {
+        throw new Error('Cannot safely edit an inline or dotted Codex server declaration')
+      }
+      kept.push(row.raw)
+      continue
+    }
+    if (!entry) continue
+    const key = row.key
+    if (table === main && ['command', 'args'].includes(key?.[0])) {
+      if (key.length !== 1) throw new Error('Unsupported nested Codex launcher key')
+      continue
+    }
+    if (table === main && key?.[0] === 'env') {
+      if (key.length === 2) variable(key[1], row, priority)
+      else if (key.length === 1 && row.inline) {
+        for (const item of row.inline) {
+          if (item.key.length !== 1) throw new Error('Unsupported nested Codex env key')
+          variable(item.key[0], item, priority)
+        }
+        if (row.comment) keep(env, null, row.comment, priority)
+      } else throw new Error('Unsupported Codex env declaration')
+    } else if (table === env && key) {
+      if (key.length !== 1) throw new Error('Unsupported nested Codex env key')
+      variable(key[0], row, priority)
+    } else keep(table, key, row.raw, priority)
+  }
+
+  function render(table) {
+    if (!entry) return []
+    const body = []
+    const has = (key) => table.rows.has(JSON.stringify([key]))
+    if (table === main) {
+      body.push(`command = ${tomlString(entry.command)}`, `args = [${entry.args.map(tomlString).join(', ')}]`)
+      if (!has('cwd')) body.push(`cwd = ${tomlString(home)}`)
+      if (!has('tool_timeout_sec')) body.push(`tool_timeout_sec = ${CODEX_TOOL_TIMEOUT_S}`)
+    } else if (table === env) {
+      for (const [key, value] of Object.entries(entry.env ?? {})) {
+        if (!has(key)) body.push(`${tomlKey(key)} = ${tomlString(value)}`)
+      }
+    }
+    for (const row of table.rows.values()) body.push(row.raw)
+    if (table === env && !body.some((l) => l.trim())) return []
+    const header = ['mcp_servers', NAME, ...table.path].map(tomlKey).join('.')
+    return [`[${header}]${table.comment ? ' ' + table.comment : ''}`, ...body]
+  }
+  let out = kept.flatMap((item) => typeof item === 'string' ? [item] : render(item)).join('\n').trimEnd()
+  for (const table of [main, env]) {
+    if (table.placed) continue
+    const block = render(table).join('\n')
+    if (block) out += (out ? '\n\n' : '') + block
+  }
+  tomlStatements(out)
   return out ? out + '\n' : ''
 }
 
 // The command, args and env of [mcp_servers.dsh-baton] (and its .env table), as setup
 // writes them (single-line strings).
 export function readCodexEntry(text) {
-  const str = String.raw`'[^'\n]*'|"(?:[^"\\\n]|\\.)*"`
   const unquote = (s) => (s.startsWith("'") ? s.slice(1, -1) : JSON.parse(s))
   let table = null
   let command = null, args = []
   const env = {}
-  for (const line of text.split(/\r?\n/)) {
+  for (const line of tomlLines(text)) {
     if (ANY_TABLE.test(line)) {
-      const m = line.match(/^\s*\[\s*mcp_servers\s*\.\s*(["']?)dsh-baton\1\s*(\.\s*env\s*)?\]/)
-      table = m ? (m[2] ? 'env' : 'main') : null
-    } else if (table === 'main') {
-      const c = line.match(new RegExp(`^\\s*command\\s*=\\s*(${str})`))
+      const m = line.match(OWN_TABLE)
+      table = m?.[2] === 'baton' ? (m[3] ?? '') : null
+    } else if (table === '') {
+      const c = line.match(new RegExp(`^\\s*command\\s*=\\s*(${TOML_STRING})`))
       if (c) command = unquote(c[1])
       const a = line.match(/^\s*args\s*=\s*\[(.*)\]/)
-      if (a) args = [...a[1].matchAll(new RegExp(str, 'g'))].map((m) => unquote(m[0]))
-    } else if (table === 'env') {
-      const kv = line.match(new RegExp(`^\\s*([\\w-]+)\\s*=\\s*(${str})`))
+      if (a) args = [...a[1].matchAll(new RegExp(TOML_STRING, 'g'))].map((m) => unquote(m[0]))
+    } else if (ENV_TABLE.test(table)) {
+      const kv = line.match(new RegExp(`^\\s*([\\w-]+)\\s*=\\s*(${TOML_STRING})`))
       if (kv) env[kv[1]] = unquote(kv[2])
     }
   }
@@ -365,7 +454,7 @@ const sameFile = (a, b) => {
 // (records of other config layers are left alone); without it any record counts.
 // Returns the text unchanged when there is nothing of ours.
 export function removeCodexHookBlock(text, file = null) {
-  let lines = String(text ?? '').split(/\r?\n/)
+  let lines = tomlLines(text ?? '')
   if (!stopGroups(lines).some((x) => x.ours)) return text
   for (;;) {
     const groups = stopGroups(lines)
@@ -462,6 +551,23 @@ export function stableNodePath(env = process.env, execPath = process.execPath) {
     }
   }
   return execPath
+}
+
+// Only Windows Antigravity expects PowerShell. Claude Code uses Git Bash even on Windows.
+// Keep the shell on the command line so the CLI can print the next wait in the same form.
+export function cliCommand(args, { client, shell, platform = process.platform, electron = process.versions.electron,
+  node = stableNodePath(), cli = path.join(import.meta.dirname, 'cli.mjs') } = {}) {
+  if (shell !== 'powershell' && !(platform === 'win32' && client === 'antigravity')) {
+    return `${electron ? 'ELECTRON_RUN_AS_NODE=1 ' : ''}"${node}" "${cli}" ${args}`
+  }
+  const quote = (p) => `'${p.replaceAll("'", "''")}'`
+  const run = `& ${quote(node)} ${quote(cli)}`
+  const tail = `${args} --shell powershell`
+  if (!electron) return `${run} ${tail}`
+  // The pipe makes PowerShell wait for a GUI exe. Piped output is decoded with the console's
+  // code page (936 on Chinese Windows breaks UTF-8 JSON), so read it as UTF-8 meanwhile.
+  // Forward appended arguments and restore the session's environment and encoding.
+  return `& { $old = $env:ELECTRON_RUN_AS_NODE; $enc = [Console]::OutputEncoding; try { $env:ELECTRON_RUN_AS_NODE = '1'; [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); ${run} @args | Write-Output } finally { $env:ELECTRON_RUN_AS_NODE = $old; [Console]::OutputEncoding = $enc } } ${tail}`
 }
 
 export const MIN_NODE = [22, 15]
@@ -604,7 +710,10 @@ export function autoRegister({ root, home = os.homedir(), env = process.env, nod
       try {
         const text = fs.existsSync(c.file) ? fs.readFileSync(c.file, 'utf8') : ''
         const current = c.read(text)
-        if (works(current)) {
+        const legacy = c.id === 'codex'
+          ? tomlStatements(text).some(({ table }) => table?.[0] === 'mcp_servers' && table[1] === OLD_NAME)
+          : text.includes(`"${OLD_NAME}"`) && JSON.parse(text.replace(/^\uFEFF/, '')).mcpServers?.[OLD_NAME]
+        if (!legacy && works(current)) {
           const same = !bare(current.command) && path.resolve(current.args[0]) === path.resolve(script)
           result.clients.push({ id: c.id, label: c.label, state: same ? 'unchanged' : 'kept', script: current.args[0] })
           continue
@@ -623,12 +732,13 @@ export function autoRegister({ root, home = os.homedir(), env = process.env, nod
       }
     }
     const codex = list.find((c) => c.id === 'codex')
+    const codexResult = result.clients.find((c) => c.id === 'codex')
     // Entries written before cwd or tool_timeout_sec existed get them here, and the old Codex
     // Stop hook goes (see removeCodexHookBlock), in one write: Codex may still have the file
     // open from the edit before, and Windows refuses to replace it then.
     result.codexHook = 'none'
     try {
-      if (codex?.present && fs.existsSync(codex.file)) {
+      if (codex?.present && codexResult.state !== 'failed' && fs.existsSync(codex.file)) {
         rewrite(codex.file, (t) => {
           const timed = addCodexToolTimeout(addCodexCwd(t, home))
           const out = removeCodexHookBlock(timed, codex.file)
@@ -640,8 +750,7 @@ export function autoRegister({ root, home = os.homedir(), env = process.env, nod
     } catch (e) {
       result.codexHook = `failed (${e.code ?? e.message})`
       // Codex then keeps 270 s waits and the old hook: say so where the Plugins page looks.
-      const c = result.clients.find((x) => x.id === 'codex')
-      if (c && c.state !== 'not-installed') Object.assign(c, { state: 'failed', error: `could not update ${codex.file}: ${e.code ?? e.message}` })
+      if (codexResult.state !== 'not-installed') Object.assign(codexResult, { state: 'failed', error: `could not update ${codex.file}: ${e.code ?? e.message}` })
     }
     // State the hook of 0.6.0–0.6.3 kept that nothing reads any more (pending.json stays:
     // conversations opened before still run the hook, which reads it).

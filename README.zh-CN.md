@@ -179,7 +179,7 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 ## 工作原理
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/architecture-dark.gif"><img src="./assets/readme/zh/architecture.gif" width="100%" alt="MCP 客户端通过 stdio 调用 dsh-baton-mcp，再经仅当前用户可访问的本地套接字连到 Harness 里的 dsh-baton-host 插件，插件驱动 Harness 的对话并实时显示；插件不可用时退回 dsh headless"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/architecture-dark.gif"><img src="./assets/readme/zh/architecture.gif" width="100%" alt="MCP 客户端通过 stdio 调用 dsh-baton-mcp，再经仅当前用户可访问的本地套接字连到 Harness 里的 dsh-baton-host 插件，插件驱动 Harness 的对话并实时显示；只有显式设置 headless 才走命令行"></picture>
 </p>
 
 <p align="center">
@@ -187,7 +187,7 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/comparison-dark.svg"><img src="./assets/readme/zh/comparison.svg" width="100%" alt="插件模式（默认）和备用 headless 对比，两者都是 dsh-baton：只有插件模式能在 Harness 界面实时可见、续接桌面版的对话、使用桌面版智能体预设；两者都沿用桌面版登录"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/comparison-dark.svg"><img src="./assets/readme/zh/comparison.svg" width="100%" alt="插件模式（默认）和手动启用的 headless 对比，两者都是 dsh-baton：只有插件模式能在 Harness 界面实时可见、续接桌面版的对话、使用桌面版智能体预设；两者都沿用桌面版登录"></picture>
 </p>
 
 **指定模型**：直接说用哪个就行，比如「交给 DeepSeek，用 V4 Pro」。`dsh_send` 会把它作为 `model`（以及 `reasoning_effort`）传过去，按 Harness 自己的模型列表匹配，所以 Harness 以后新加的模型一出现就能用。只对这个对话生效，Harness 的默认模型保持不变。`dsh_list_models` 可以看有哪些模型。
@@ -220,7 +220,7 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 
 ### 转交之后怎么验收
 
-不用光听 DeepSeek 自己说做完了。运行前，dsh-baton 先记下文件夹里有什么；运行结束后，它会列出到底新建、修改、删除了哪些文件，并亲自跑一遍项目自己的测试（`npm test`，或者客户端在 `checks` 里给的命令）。接着，另一个只读的 DeepSeek 子智能体会对照需求逐条检查，最后给一张表：哪条需求、做到没有、依据在哪个文件第几行。Claude 或 GPT 只看这些，没做到的一次性发回去改，只有表里写着「没做到」的地方才去翻代码。不用 `cwd` 指定的话，新对话就开在你当前工作的文件夹里。
+不用光听 DeepSeek 自己说做完了。运行前，dsh-baton 先记下文件夹里有什么；运行结束后，它会列出到底新建、修改、删除了哪些文件，并亲自跑一遍项目自己的测试（`npm test`，或者客户端在 `checks` 里给的命令）。发送时带了 `checks`，默认会请另一个只读的 DeepSeek 子智能体对照需求逐条检查，最后给一张表：哪条需求、做到没有、依据在哪个文件第几行。Claude 或 GPT 只看这些，没做到的一次性发回去改，只有表里写着「没做到」的地方才去翻代码。不用 `cwd` 指定的话，新对话就开在你当前工作的文件夹里。
 
 <p align="center">
   <img src="./docs/benchmarks/token-usage-2026-10/charts/evidence-chain.zh.svg" width="100%" alt="一次真实转交的证据链：用户提需求，Codex 写规格和验收命令，dsh-baton 给文件夹拍快照，DeepSeek Harness 写出 11 个文件，dsh-baton 自己列出改动并跑 npm test，Codex 主动打回一处，dsh-baton 再次验收，Codex 通过，基准测试自己的验收 13/13 通过">
@@ -306,14 +306,18 @@ Dot 跑在 OpenAI 云端，不会加载你电脑上的 MCP 服务器。但它连
 
 </details>
 
-默认值不合适时，比如要换套接字路径或强制用 headless 模式：
+需要更换套接字路径、调整启动等待时间或选择 headless 模式时，可以设置以下环境变量。
 
 <details>
 <summary>环境变量</summary>
 
+重新注册会保留你在 MCP 服务器条目 `env` 中设置的环境变量。
+
 | 变量 | 默认值 | 作用 |
 |---|---|---|
-| `DSH_BATON_BACKEND` | `auto` | `auto`、`host` 或 `headless` |
+| `DSH_BATON_BACKEND` | `auto` | `auto` 和 `host` 都通过插件发送。只有显式设置 `headless` 才通过 CLI 运行任务 |
+| `DSH_BATON_LAUNCH_WAIT_S` | `60` | 后台启动 Harness 后等待插件响应的秒数。设为 `0` 禁止自动启动 |
+| `DSH_BATON_CHECKS_REVIEW` | `subagent` | 带 `checks` 时，`subagent` 请只读子代理逐项核对并列表，`self` 由 Harness 自查并列同一张表，`none` 不追加要求，客户端只根据 `evidence.checks` 判断 |
 | `DSH_BATON_HOME` | `~/.dsh-baton` | 套接字和 headless 运行记录的位置 |
 | `DSH_BATON_SOCKET` | `$DSH_BATON_HOME/host.sock` | 插件套接字路径（插件和 MCP 两边要一致）；Windows 上映射为按用户区分的命名管道，见 [WINDOWS.md](WINDOWS.md) |
 | `DSH_BATON_WAIT_S` | Codex：它对 dsh-baton 的 `tool_timeout_sec` 减 60（插件设的是 3540，没设时 270）；其他 `50` | 一次 `dsh_wait` 等多久；要小于客户端的工具超时 |
@@ -324,12 +328,12 @@ Dot 跑在 OpenAI 云端，不会加载你电脑上的 MCP 服务器。但它连
 
 </details>
 
-Harness 插件连不上时：
+插件没有响应时，MCP 和 CLI 在 macOS 和 Windows 上会尝试在后台启动 Harness，等插件响应后再发送。启动失败或等待超时，任务就不会发出。Linux、连接被拒绝访问、等待已有任务或跟随目标时都不会自动启动。所有模式都能读取已有的 headless 运行记录。
 
 <details>
-<summary>备用 headless 说明</summary>
+<summary>手动启用 headless 模式</summary>
 
-插件不可用时，MCP 服务器会自动改用 Harness 自带的 `dsh headless` 命令。它只能续接自己新建的对话，不能续接桌面版里建的对话（headless 不加载 `standard` 等智能体预设）；新建的对话也不会出现在桌面版侧边栏。默认通过 [`patches/account.patch.yml`](patches/account.patch.yml) 沿用桌面版的 DeepSeek 账号登录，不需要 API key。
+要在不开桌面应用的情况下运行任务，请设置 `DSH_BATON_BACKEND=headless`。Harness 自带的 `dsh headless` 默认通过 [`patches/account.patch.yml`](patches/account.patch.yml) 沿用桌面版的 DeepSeek 账号登录，费用从该账号余额扣除。即使在桌面版中选了第三方模型插件，也会使用该账号。headless 只能续接自己新建的对话，不加载 `standard` 等桌面版智能体预设。新对话不会出现在桌面版侧边栏。
 
 </details>
 
