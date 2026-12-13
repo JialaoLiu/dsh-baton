@@ -10,6 +10,7 @@ Verified on Windows 11 with DeepSeek Harness 0.2.1-rc.3 (desktop app), Node.js 2
   - `DSH_BATON_HOME` / `DSH_BATON_SOCKET` still move it. A path is mapped the same way on both sides, and a value that is already `\\.\pipe\…` is used as is.
   - There is no file to clean up: the pipe disappears when Harness exits.
   - Access: Windows' default pipe security lets other standard users only read it, so they cannot drive Harness through it. Administrators and SYSTEM can, as with any process you run.
+  - Scheduled Task / background `dsh web`: if `dsh --profile web` is started by a Scheduled Task running as `SYSTEM`, Windows' default pipe security can block non-elevated MCP clients running under your user account. Run the boot-time task under your own user account instead (e.g. `New-ScheduledTaskPrincipal -UserId "<HOST>\<user>" -LogonType S4U -RunLevel Limited`), which keeps unattended startup before logon while matching the user SID of Antigravity / Claude Code / Codex.
 - **The headless backend uses Harness's own CLI.** The desktop app ships no `dsh.exe`. Harness ≥ 0.2.1 has a launcher at `resources\runtime\cli\bin\dsh.cmd`; older builds only have the CLI packed in `resources\app.asar`, which runs on the app's own Electron binary. dsh-baton finds it automatically, in this order:
   1. `DSH_BIN`, if set;
   2. `dsh` on `PATH`, preferring `.exe` / `.cmd` / `.bat` over extensionless shims (Harness's "add dsh to PATH" setting puts `dsh.cmd` there);
@@ -26,6 +27,7 @@ Exactly as in the [README](README.md#quick-start): in Harness add the plugin `ds
 - Claude Code runs the background `wait_command` in Git Bash.
 - Antigravity: when it is installed, the plugin also writes `%USERPROFILE%\.gemini\config\mcp_config.json`. Restart Antigravity once after switching the plugin on. It waits as on macOS: one background `wait_command` that wakes it when the run ends, with no turns spent meanwhile. Where its sandboxed terminal may not open Harness's named pipe, the command follows the run through its record file in `%USERPROFILE%\.dsh-baton\host-runs` instead.
 - Codex waits as on macOS: the plugin writes `tool_timeout_sec = 3600` into `[mcp_servers.dsh-baton]` in `%USERPROFILE%\.codex\config.toml`, so it waits for a run of any length with one `dsh_wait` call an hour. Nothing to trust in Codex: **Settings → Hooks** stays empty.
+- **`dsh --profile web` (Web GUI):** unlike the `desktop` profile (which is managed exclusively by the Electron app), the `web` profile can install the plugin either in the Web UI **Plugins** page or from PowerShell via `dsh plugin --profile web add dsh-baton-host`, then restarting `dsh web`.
 - With the hoisted profile layout, uninstalling a plugin can leave a `node_modules\dsh-baton-host` (or old `dsh-bridge-host`) link in `%USERPROFILE%\.dsh\profiles\desktop`; `setup --remove` deletes it once the profile no longer lists the plugin.
 
 ### If the Plugins page cannot uninstall or install it
@@ -95,9 +97,9 @@ The suite runs on Windows with named pipes. Two POSIX-only checks are skipped: f
 
 ## 中文要点
 
-- **套接字改为命名管道。** Windows 上 Node 不能监听 Unix 套接字文件，所以同一路径被映射成按用户区分的命名管道 `\\.\pipe\dsh-baton-<哈希>`。插件和 MCP 两边算法一致，`DSH_BATON_SOCKET` 仍然可用，Harness 退出后管道自动消失。
+- **套接字改为命名管道。** Windows 上 Node 不能监听 Unix 套接字文件，所以同一路径被映射成按用户区分的命名管道 `\\.\pipe\dsh-baton-<哈希>`。插件和 MCP 两边算法一致，`DSH_BATON_SOCKET` 仍然可用，Harness 退出后管道自动消失。若通过 Windows 计划任务开机拉起 `dsh --profile web`，不要用 `SYSTEM` 账户（默认管道权限会挡住普通用户侧的 MCP 客户端），改用当前用户账户的 `S4U` + `Limited` 权限（既保留未登录开机自启，又与 MCP 客户端同用户互通）。
 - **headless 用 Harness 自带的 CLI。** Harness ≥ 0.2.1 自带 `resources\runtime\cli\bin\dsh.cmd`；更早的版本只有打包在 `app.asar` 里的 CLI，由 Harness 自己的 exe 以 Node 模式运行。会按顺序自动查找：`DSH_BIN`、`PATH` 里的 `dsh`、默认安装位置，以及注册表里的自定义安装目录。
-- **安装和 macOS 完全相同。** 在 Harness 插件页添加 `dsh-baton-host` 并启用，详见 [README](README.zh-CN.md#快速上手)。
+- **安装和 macOS 完全相同。** 在 Harness 插件页添加 `dsh-baton-host` 并启用，详见 [README](README.zh-CN.md#快速上手)。若使用 `dsh --profile web`，除了在 Web 插件页添加外，也可在终端执行 `dsh plugin --profile web add dsh-baton-host` 后重启 `dsh web`（仅 `desktop` profile 禁止 CLI 管理）。
 - **Antigravity。** 装了 Antigravity 时，插件还会写 `%USERPROFILE%\.gemini\config\mcp_config.json`，启用插件后重启 Antigravity 一次。等待方式和 macOS 一样：跑一个后台 `wait_command`，任务结束时把它叫醒，等待期间不占轮次。如果它的沙箱终端打不开 Harness 的命名管道，这个命令会改读 `%USERPROFILE%\.dsh-baton\host-runs` 里的运行记录文件。
 - **Codex 的等待和 macOS 一样。** 插件在 `%USERPROFILE%\.codex\config.toml` 的 `[mcp_servers.dsh-baton]` 里写入 `tool_timeout_sec = 3600`，任务多长都能等，每小时只调一次 `dsh_wait`。Codex 里不用信任任何东西，**设置 → 钩子** 一直是空的。
 - **插件启用时自动注册 MCP。** 它把 MCP 服务器复制到 `%USERPROFILE%\.dsh-baton\app`，再直接写 Claude Code 和 Codex 的用户级配置（用 `PATH`、`%ProgramFiles%\nodejs` 或 nvm-windows 里找到的 `node.exe` 绝对路径；没装 Node.js 时，改用 `DeepSeek Harness.exe` 本身以 Node 模式运行，不弹窗口，不用另外安装任何东西），桌面版的 `claude` / `codex` 不在 `PATH` 里也没关系。之后新开对话就有 `dsh_*` 工具；Codex 每次最多等 270 秒，不用再配超时。没能注册时，在 PowerShell 里运行 `npx -y dsh-baton-mcp setup`。
