@@ -402,7 +402,7 @@ codex mcp add dsh-baton -- "$(command -v node)" "$PWD/dsh-baton/src/server.mjs"
   <picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/limits-dark.svg"><img src="./assets/readme/en/limits.svg" width="100%" alt="Good to know: a message typed in the UI mid-run is flagged on the run as a human interjection, run records survive a Harness restart (cut-short runs show interrupted), Claude Code is woken once when a run ends, Codex makes one call an hour, however long the run"></picture>
 </p>
 
-Any process running as your OS user can drive Harness through the socket, the same as running `dsh` directly. dsh-baton relies on Harness's internal service APIs (0.2.1 and 0.2.2 today), so a major Harness update may need a follow-up release.
+Any process running as your OS user can drive Harness through the socket, the same as running `dsh` directly. dsh-baton relies on Harness's internal service APIs (0.2.1, 0.2.2 and 0.3.0 today), so a major Harness update may need a follow-up release.
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/divider-dark.svg"><img src="./assets/readme/en/divider.svg" width="100%" alt=""></picture></p>
 

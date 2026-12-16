@@ -23,7 +23,7 @@ process.env.DSH_BATON_AUTO_REGISTER = '0'
 // goal: sessionId -> the goal projection's wire value (Harness's values.goal);
 // log: sessionId -> the session's event log as inspect returns it; goals / agents: Harness's
 // goals and agents services, reached through inject.
-function startHost({ activity = () => [], sessions = [], workspaces = [], archived = [], sock: sockPath, home, web, settings, queue = false, recheckMs = 300, models, account, goal, log, goals, agents, agentTeams, actionCards, promptGate } = {}) {
+function startHost({ activity = () => [], sessions = [], workspaces = [], archived = [], sock: sockPath, home, web, settings, queue = false, recheckMs = 300, models, account, deepseekAccount, goal, log, goals, agents, agentTeams, actionCards, promptGate } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-'))
   // Run records go to the bridge home: keep them out of the real ~/.dsh-baton.
   const homeDir = home ?? path.join(dir, 'bridge')
@@ -57,9 +57,9 @@ function startHost({ activity = () => [], sessions = [], workspaces = [], archiv
     effect: (fn) => disposers.push(fn()),
     waterfall: async (ev, { sessionId }) => activity(sessionId),
     logger: { info: () => {}, error: (m) => logs.push(m) },
-    ...(web || settings || models?.viaInject || account || goals || agents || agentTeams || actionCards ? {
+    ...(web || settings || models?.viaInject || account || deepseekAccount || goals || agents || agentTeams || actionCards ? {
       inject: (deps, fn) => {
-        const services = { webServer: web, settings, agentDefaultModel: models?.viaInject ? models.agentDefaultModel : undefined, accountController: account, goals, agents, agentTeams, actionCards }
+        const services = { webServer: web, settings, agentDefaultModel: models?.viaInject ? models.agentDefaultModel : undefined, modelController: models?.modelController, accountController: account, deepseekAccount, goals, agents, agentTeams, actionCards }
         if (deps.every((d) => services[d])) fn({ effect: (f) => disposers.push(f()), ...services })
       },
     } : {}),
@@ -1264,12 +1264,12 @@ function fakeModels({ groups = CATALOG, saveMs = () => 20, selectModel = true, d
   return fake
 }
 
-test('a send on the DeepSeek account is refused when every wallet is empty; any balance, a failed read or another provider lets it through', async (t) => {
+for (const service of ['account', 'deepseekAccount']) test(`a send on the DeepSeek account is refused when every wallet is empty; any balance, a failed read or another provider lets it through (${service})`, async (t) => {
   const m = fakeModels({ groups: [...CATALOG, { id: 'deepseek-api', name: 'DeepSeek API', models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] }] })
   let balance = { status: 'ready', value: [{ currency: 'CNY', balance: '0.00' }], bonusWallets: [{ currency: 'CNY', balance: '0' }] }
   const reads = []
   const account = { getBalance: async (client) => { reads.push(client); if (balance instanceof Error) throw balance; return balance } }
-  const h = startHost({ models: m, account }); t.after(h.close); await h.ready
+  const h = startHost({ models: m, [service]: account }); t.after(h.close); await h.ready
   await assert.rejects(h.call('send', { message: 'go', session_id: 's1' }), /No message was sent: the DeepSeek account has no balance left \(CNY 0\.00, CNY 0\)/)
   await assert.rejects(h.call('send', { message: 'go', cwd: W }), /Session new-1 was created, but no message was sent: the DeepSeek account has no balance left/)
   assert.equal(m.calls.prompt.length, 0, 'nothing reached Harness')
@@ -1415,6 +1415,19 @@ test('a Harness without selectModel/modelCatalog, or without its default-model s
 
   const bare = startHost(); t.after(bare.close); await bare.ready
   await assert.rejects(bare.call('models'), /cannot choose a model per session/)
+})
+
+test('Harness 0.3.0: the model list comes from modelController.catalog(), not the session controller', async (t) => {
+  const m = fakeModels()
+  m.viaInject = true
+  m.modelController = { catalog: m.controller.modelCatalog }
+  delete m.controller.modelCatalog
+  const h = startHost({ models: m }); t.after(h.close); await h.ready
+  assert.deepEqual((await h.call('models')).models.map((x) => x.name), ['DeepSeek-V4.1-Flash', 'DeepSeek-V4-Pro'])
+  const r = await h.call('send', { message: 'go', cwd: W, model: 'V4 Pro', reasoning_effort: 'low' })
+  assert.deepEqual(r.model, { provider: 'deepseek-account', model: 'deepseek-v4-pro', reasoning_effort: 'low' })
+  await m.settled()
+  assert.equal(m.state.default.model, 'deepseek-v4.1-flash', 'the default is kept')
 })
 
 test('models lists the catalog and the default; list_sessions shows each session\'s model', async (t) => {
@@ -2352,28 +2365,29 @@ test('the settings route after review: a save from another machine is refused, a
 
 // Harness's actionCards service (Personalized recommendations): the session's proposals and
 // decisions, and act() as a card's button calls it.
-function fakeCards() {
+// idKey: cards are named by callId, since Harness 0.3.0 by cardId.
+function fakeCards(idKey = 'callId') {
   const views = {}
   const view = (session) => (views[session.id] ??= { proposals: {}, decisions: {} })
   const acted = []
   const cards = {
     view,
-    propose: (sessionId, callId, turn, action, details) => { view({ id: sessionId }).proposals[callId] = { callId, turn, action, title: `card ${callId}`, brief: `what ${callId} does`, details } },
+    propose: (sessionId, callId, turn, action, details) => { view({ id: sessionId }).proposals[callId] = { [idKey]: callId, turn, action, title: `card ${callId}`, brief: `what ${callId} does`, details } },
     act: async (agent, callId, verb, payload) => {
       acted.push([agent.id, callId, verb, payload])
       const p = view(agent.session).proposals[callId]
       if (!p) return { status: 'refused', reason: 'unknown' }
       if (verb === 'restore') return { status: 'refused', reason: 'unavailable' }
       const phase = { create: 'creating', dismiss: 'dismissed', enable: 'enabled' }[verb]
-      view(agent.session).decisions[callId] = { callId, action: p.action, phase, ...(payload ? { data: payload } : {}) }
+      view(agent.session).decisions[callId] = { [idKey]: callId, action: p.action, phase, ...(payload ? { data: payload } : {}) }
       return verb === 'create' ? { status: 'accepted' } : { status: 'settled', decision: view(agent.session).decisions[callId] }
     },
   }
   return { cards, acted }
 }
 
-test('action cards: a run reports the card its own turn offered, and card acts on it as its button does', async (t) => {
-  const { cards, acted } = fakeCards()
+for (const idKey of ['callId', 'cardId']) test(`action cards (${idKey}): a run reports the card its own turn offered, and card acts on it as its button does`, async (t) => {
+  const { cards, acted } = fakeCards(idKey)
   const agents = { get: (id) => ({ id, session: { id } }) }
   const h = startHost({ actionCards: cards, agents })
   t.after(h.close); await h.ready

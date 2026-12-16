@@ -76,11 +76,6 @@ window.__ModuleLoader__.load({
       handoverUnreadable: '设置文件读不出来（{error}），转交暂时不用这里的设置。重新选一次就会写好。',
       saved: '已保存',
       saveFailed: '没能保存：{error}',
-      effortOff: '关',
-      effortLow: '低',
-      effortMedium: '中',
-      effortHigh: '高',
-      effortMax: '最高',
     }
     const en = {
       sentFrom: 'Sent by {name} from another chat',
@@ -121,11 +116,6 @@ window.__ModuleLoader__.load({
       handoverUnreadable: 'The settings file could not be read ({error}), so hand-overs do not use these settings for now. Choosing again writes it afresh.',
       saved: 'Saved',
       saveFailed: 'Not saved: {error}',
-      effortOff: 'Off',
-      effortLow: 'Low',
-      effortMedium: 'Medium',
-      effortHigh: 'High',
-      effortMax: 'Max',
     }
 
     // --- Plugins page ------------------------------------------------------------
@@ -199,7 +189,6 @@ window.__ModuleLoader__.load({
     // The model and reasoning effort new hand-over sessions start on (host: /dsh-baton/handover).
     // A change is saved at once; the host checks it against Harness's model list.
     const handoverUrl = () => new URL('dsh-baton/handover', document.baseURI).pathname
-    const EFFORT_KEYS = { off: 'effortOff', low: 'effortLow', medium: 'effortMedium', high: 'effortHigh', max: 'effortMax' }
     const FIELD = { display: 'flex', flexDirection: 'column', gap: 6, maxWidth: 420 }
     // The detail page's sections as Harness's own settings cards: rows with the name on the
     // left and the value or control on the right, so nothing stretches across the page.
@@ -336,11 +325,12 @@ window.__ModuleLoader__.load({
       const models = view.models ?? []
       const current = models.find((m) => key(m) === view.model)
       const def = view.default ? models.find((m) => m.provider === view.default.provider && m.model === view.default.model) : null
-      // Efforts come as { id, name }; ours are translated, any other shows Harness's name.
+      // Efforts come as { id, name }.
       const effortList = (m) => (m ? m.reasoning_efforts ?? [] : def?.reasoning_efforts ?? []).map((e) => (typeof e === 'string' ? { id: e, name: e } : e))
       const effortsOf = (m) => effortList(m).map((e) => e.id)
       const efforts = effortsOf(current)
-      const effortName = (id) => (EFFORT_KEYS[id] ? t(EFFORT_KEYS[id]) : effortList(current).find((e) => e.id === id)?.name ?? id)
+      // Harness's own names (Off, Low, High, Max), as its model menu shows them in every language.
+      const effortName = (id) => effortList(current).find((e) => e.id === id)?.name ?? id
       async function save(next) {
         setBusy(true)
         setNote(null)

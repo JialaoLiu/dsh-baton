@@ -229,8 +229,10 @@ export function apply(ctx) {
   let settings = null
   // Harness's default-model service (see defaultModel()), when this Harness has one.
   let defaultModelService = null
+  let modelService = null
   // Harness's DeepSeek account service, when this Harness has one: read for the balance.
   let accountService = null
+  let accountFallback = null // Harness 0.3.0 dropped accountController; deepseekAccount has the same getBalance
   const runs = new Map() // runId -> run
   let stopping = false // set when the plugin unloads: release every wait()
   const waiters = new Map() // runId -> Set<resolve>
@@ -1397,7 +1399,7 @@ export function apply(ctx) {
   // all name the model whose id or name reads that way once case, spaces, hyphens,
   // underscores and a leading "deepseek" are left out. No model name is written here.
 
-  const MODELS_UNSUPPORTED = 'This DeepSeek Harness version cannot choose a model per session: its session controller has no modelCatalog/selectModel. Leave out model and reasoning_effort, or update Harness.'
+  const MODELS_UNSUPPORTED = 'This DeepSeek Harness version cannot choose a model per session: it has no model list or no selectModel. Leave out model and reasoning_effort, or update Harness.'
   const modelKey = (s) => String(s ?? '').toLowerCase().replace(/[\s_-]+/g, '').replace(/^deepseek/, '')
   // Harness's default-model service comes through inject (below); reading it off ctx
   // without that throws in Harness, so that read is only a fallback.
@@ -1405,12 +1407,20 @@ export function apply(ctx) {
     if (defaultModelService) return defaultModelService
     try { return ctx.agentDefaultModel ?? null } catch { return null }
   }
-  const canSelect = () => typeof controller.modelCatalog === 'function' && typeof controller.selectModel === 'function'
+  // Harness 0.3.0 moved the model list from its session controller (modelCatalog) to a
+  // service of its own, modelController.catalog(); both return the same shape.
+  const catalogReader = () => {
+    if (typeof modelService?.catalog === 'function') return () => modelService.catalog()
+    if (typeof controller.modelCatalog === 'function') return () => controller.modelCatalog()
+    return null
+  }
+  const canSelect = () => Boolean(catalogReader()) && typeof controller.selectModel === 'function'
   const shownModel = (s) => (s ? { provider: s.provider, model: s.model, reasoning_effort: s.reasoningEffort ?? null } : null)
 
   async function catalog() {
-    if (typeof controller.modelCatalog !== 'function') throw new Error(MODELS_UNSUPPORTED)
-    return controller.modelCatalog()
+    const read = catalogReader()
+    if (!read) throw new Error(MODELS_UNSUPPORTED)
+    return read()
   }
 
   async function models() {
@@ -1753,10 +1763,11 @@ export function apply(ctx) {
   const BALANCE_TTL_MS = 60_000
   let balanceSeen = 0
   async function emptyBalance() {
-    if (!accountService || typeof accountService.getBalance !== 'function' || Date.now() - balanceSeen < BALANCE_TTL_MS) return null
+    const account = accountService ?? accountFallback
+    if (typeof account?.getBalance !== 'function' || Date.now() - balanceSeen < BALANCE_TTL_MS) return null
     try {
       const client = { version: VERSION, locale: 'en', timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60 }
-      const b = await Promise.race([accountService.getBalance(client), new Promise((resolve) => setTimeout(resolve, 5000, null))])
+      const b = await Promise.race([account.getBalance(client), new Promise((resolve) => setTimeout(resolve, 5000, null))])
       if (b?.status !== 'ready') return null
       const wallets = [...(b.value ?? []), ...(b.bonusWallets ?? [])]
       if (wallets.some((w) => Number(w.balance) > 0)) { balanceSeen = Date.now(); return null }
@@ -1819,6 +1830,7 @@ export function apply(ctx) {
       return session && typeof cardsService?.view === 'function' ? cardsService.view(session) : null
     } catch { return null }
   }
+  const cardIdOf = (p) => p?.cardId ?? p?.callId // Harness 0.3.0 names a card by cardId, earlier ones by callId
   const cardIds = (sessionId) => Object.keys(cardView(sessionId)?.proposals ?? {})
   function publicCard(view, callId) {
     const p = view?.proposals?.[callId]
@@ -1839,8 +1851,8 @@ export function apply(ctx) {
     const before = new Set(run.cardsBefore ?? [])
     // A run still open (background work) after a later turn began: only cards from before that turn.
     const until = run.cardsUntil ? new Set(run.cardsUntil) : null
-    const mine = Object.values(view.proposals).filter((p) => !before.has(p.callId) && (!until || until.has(p.callId))).sort((a, b) => b.turn - a.turn)[0]
-    return mine ? publicCard(view, mine.callId) : null
+    const mine = Object.values(view.proposals).filter((p) => !before.has(cardIdOf(p)) && (!until || until.has(cardIdOf(p)))).sort((a, b) => b.turn - a.turn)[0]
+    return mine ? publicCard(view, cardIdOf(mine)) : null
   }
   // A run's card as it stands now (the user may have clicked it in Harness meanwhile).
   const cardNow = (run) => (run.card ? publicCard(cardView(run.sessionId), run.card.call_id) ?? run.card : null)
@@ -1869,7 +1881,7 @@ export function apply(ctx) {
     // A run names its own card only: one that offered none must not act on another turn's card
     // (one the user was never asked about). The newest card is taken for a session_id alone.
     if (run && !call_id && !run.card) throw new Error(`Run ${run.id} offered no card, so there is nothing to act on for it.`)
-    const id = call_id ?? run?.card?.call_id ?? Object.values(view.proposals).sort((a, b) => b.turn - a.turn)[0]?.callId
+    const id = call_id ?? run?.card?.call_id ?? cardIdOf(Object.values(view.proposals).sort((a, b) => b.turn - a.turn)[0])
     const proposal = id ? view.proposals[id] : null
     if (!proposal) throw new Error(`Session ${sessionId} has no card${call_id ? ` ${call_id}` : ''}.`)
     const payload = verb === 'create'
@@ -2448,9 +2460,17 @@ export function apply(ctx) {
       accountService = child.accountController
       child.effect(() => () => { if (accountService === child.accountController) accountService = null }, 'dsh-baton-host account')
     })
+    ctx.inject(['deepseekAccount'], (child) => {
+      accountFallback = child.deepseekAccount
+      child.effect(() => () => { if (accountFallback === child.deepseekAccount) accountFallback = null }, 'dsh-baton-host account (0.3.0)')
+    })
     ctx.inject(['agentDefaultModel'], (child) => {
       defaultModelService = child.agentDefaultModel
       child.effect(() => () => { if (defaultModelService === child.agentDefaultModel) defaultModelService = null }, 'dsh-baton-host default model')
+    })
+    ctx.inject(['modelController'], (child) => {
+      modelService = child.modelController
+      child.effect(() => () => { if (modelService === child.modelController) modelService = null }, 'dsh-baton-host model list')
     })
     ctx.inject(['goals'], (child) => {
       goalsService = child.goals
