@@ -190,8 +190,8 @@ function serverRoot() {
   return null
 }
 
-// The Harness install this process runs from, so its bundled Node (whose path changes
-// with every Harness update) is never registered.
+// The Harness install this process runs from, so the launcher scripts in it (they only work
+// from Harness itself) are never taken for the user's own Node.js.
 function harnessDir() {
   const exe = process.execPath
   const app = exe.match(/^(.*?\.app)(?=[\\/])/)
@@ -257,8 +257,15 @@ export function apply(ctx) {
 
   // --- run bookkeeping ------------------------------------------------------
 
+  // Harness has taken a queued message for a turn, but its user/message is not in the log yet:
+  // while Harness compacts a long session first, that takes tens of seconds (#4).
+  const isStarting = (run) => {
+    const claim = run.state === 'queued' && !run.sawPrompt ? claims.get(run) : undefined
+    return Boolean(claim && (claim.exact || claim.confirmed) && !claim.ended)
+  }
+
   const publicRun = (run, tail = 20) => ({
-    run_id: run.id, session_id: run.sessionId, state: run.state, started_at: run.startedAt, ended_at: run.endedAt,
+    run_id: run.id, session_id: run.sessionId, state: run.state, ...(isStarting(run) ? { starting: true } : {}), started_at: run.startedAt, ended_at: run.endedAt,
     message_preview: run.preview, final_text: run.finalText, turn_end: run.turnEnd, error: run.error,
     ...(run.sender ? { sender: run.sender } : {}),
     ...(run.model ? { model: run.model } : {}),
@@ -2440,10 +2447,11 @@ export function apply(ctx) {
     setImmediate(guard('register', async () => {
       const root = serverRoot()
       if (!root) { registration = { state: 'done', ok: false, error: 'no-server', clients: [] }; return }
-      const { autoRegister, harnessRuntime } = await import(pathToFileURL(path.join(root, 'src', 'register.mjs')).href)
-      // Inside the desktop app, its own binary can stand in for a missing Node.js.
+      const { autoRegister, bundledNode, harnessRuntime } = await import(pathToFileURL(path.join(root, 'src', 'register.mjs')).href)
+      // Inside the desktop app, the Node.js it ships can stand in for a missing one, and its
+      // own binary for that.
       const fallback = process.versions.electron && harnessRuntime ? harnessRuntime(process.execPath) : null
-      const result = autoRegister({ root, harnessDir: harnessDir(), fallback })
+      const result = autoRegister({ root, harnessDir: harnessDir(), bundled: () => (process.versions.electron && bundledNode ? bundledNode(process.execPath) : null), fallback })
       registration = { state: 'done', ...result }
       const summary = result.clients.map((c) => `${c.label}: ${c.state}${c.error ? ` (${c.error})` : ''}`).join(', ')
       ctx.logger?.[result.ok ? 'info' : 'error']?.(`dsh-baton-host MCP registration: ${summary || result.error}${result.codexHook && result.codexHook !== 'none' ? `; old Codex Stop hook: ${result.codexHook}` : ''}`)

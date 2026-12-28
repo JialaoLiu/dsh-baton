@@ -333,6 +333,15 @@ test('a follow outlives a Harness restart: a lost connection is retried from the
   assert.ok(fresh.result.asked.since_ms >= t0 - 1000 && fresh.result.asked.since_ms <= t0 + 5000, 'since_ms set for the retry')
 })
 
+test('dsh_status: a message still in the queue says how to change it, one a turn has taken does not', async () => {
+  const { result: queued } = await callAs('codex-mcp-client', 'dsh_status', { run_id: 'hrun-1' }, { status: { run_id: 'hrun-1', state: 'queued' } })
+  assert.match(queued.queue_hint, /dsh_update_queued/)
+  assert.equal(queued.starting_note, undefined)
+  const { result: starting } = await callAs('codex-mcp-client', 'dsh_status', { run_id: 'hrun-1' }, { status: { run_id: 'hrun-1', state: 'queued', starting: true } })
+  assert.equal(starting.queue_hint, undefined, 'changing it would only fail')
+  assert.match(starting.starting_note, /can no longer be edited, removed or steered/)
+})
+
 test('dsh_status takes a session id; an older plugin that only knows runs is named as too old', async () => {
   const st = await callAs('codex-mcp-client', 'dsh_status', { session_id: 's1' }, { status: { session_id: 's1', busy: true, goal: GOAL } })
   assert.equal(st.result.goal.rounds_started, 25)

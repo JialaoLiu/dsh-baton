@@ -85,6 +85,10 @@ test('Codex: no cwd means the thread cwd from its rollout, not the server folder
   const meta = { 'x-codex-turn-metadata': { thread_id: thread } }
   const { host } = await sendFrom({ clientName: 'codex-mcp-client', cwd: codexHome, args: { message: 'hi' }, meta, env: { CODEX_HOME: codexHome } })
   assert.equal(host.cwd, '/projects/demo')
+  // A newer day moved to a drive that is not there now, linked back: passed over, nothing fails.
+  fs.symlinkSync(path.join(codexHome, 'unplugged'), path.join(codexHome, 'sessions', '2026', '10', '27'), 'junction')
+  const linked = await sendFrom({ clientName: 'codex-mcp-client', cwd: codexHome, args: { message: 'hi' }, meta, env: { CODEX_HOME: codexHome } })
+  assert.equal(linked.host?.cwd, '/projects/demo')
   // Unknown thread, server started inside CODEX_HOME: no folder is guessed, and Codex is told
   // to name one instead of getting the host's bare "needs cwd".
   const none = await sendFrom({ clientName: 'codex-mcp-client', cwd: codexHome, args: { message: 'hi' }, meta: { 'x-codex-turn-metadata': { thread_id: 'nope' } }, env: { CODEX_HOME: codexHome } })

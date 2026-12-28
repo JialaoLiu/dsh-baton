@@ -36,7 +36,12 @@ async function waitOnRunFile(runId, total_s) {
   }
 }
 
+const CODEX_WAIT = 'Keep one foreground wait until Harness replies or needs input. Do not poll status, activity, session messages, logs or files, repeat the delegated work, or end your turn expecting a wake-up. Only do separate work if explicitly requested. In a script cell start with // @exec: {"yield_time_ms": 300000}. If exec_command returns a session_id, keep awaiting write_stdin with empty chars and yield_time_ms 300000 in that cell until exit. If the cell yields, resume that cell with the longest wait. A yield is not a timeout. Relay new user instructions promptly.'
+
 const USAGE = `Usage: dsh-baton <command> [args]
+
+  Codex: prefer ask --from codex for one blocking call. After send, run wait_command immediately.
+  ${CODEX_WAIT}
 
   setup [--remove]                                        register the MCP server for Claude Code, Codex and Antigravity
   codex-stop-hook                                         the Codex Stop hook of plugins 0.6.0–0.6.3, for conversations opened before 0.6.4
@@ -98,6 +103,10 @@ function sendArgs(message, flags) {
   return { message, sender, session_id: flags.session, cwd: flags.cwd, workspace_id: flags.workspace, ...(flags.mode ? { mode: flags.mode } : {}) }
 }
 
+// Detect the terminal without changing the sender label of an unlabelled message.
+const codexTerminal = () => (core.senderOf(flags.from ?? core.setting('SENDER')) ?? (process.env.CODEX_THREAD_ID && 'codex')) === 'codex'
+const codexWait = (id) => self(`wait ${id} --from codex`)
+
 // The fixed workspace of a sender that runs ask without a folder.
 const HOMES = { dot: { dir: 'ChatGPT_Dot', title: 'ChatGPT Dot' } }
 
@@ -131,7 +140,14 @@ function cliHints(v, sender) {
 // Wait for a run and print it (wait, and ask after its send). With ask, the hints name this
 // command line instead of the MCP tools, which the asking client does not have.
 async function waitRun(runId, flags, { ask = false } = {}) {
-  const print = ask ? (v) => console.log(JSON.stringify(cliHints(v, typeof ask === 'string' ? ask : undefined), null, 2)) : (v) => console.log(JSON.stringify(v, null, 2))
+  const print = (v) => {
+    const out = ask ? cliHints(v, typeof ask === 'string' ? ask : undefined) : v
+    if (codexTerminal() && v.timed_out && !v.needs_input && !v.harness_down && ['queued', 'running', 'following'].includes(v.state)) {
+      out.wait_command = v.follow_command ?? codexWait(runId)
+      out.hint = `The wait expired, not the task. Resume with ${out.wait_command}. ${CODEX_WAIT}`
+    }
+    console.log(JSON.stringify(out, null, 2))
+  }
   // So that dsh_wait in the same client knows this run is waited for already.
   markWaiting(runId)
   const total_s = Number(flags.timeout) || 24 * 3600
@@ -217,7 +233,9 @@ async function main() {
       return print(await core.api.read_session({ session_id: rest[0], last: Number(flags.last) || 10 }))
     case 'send': {
       const message = rest.join(' ') === '-' ? await readStdin() : rest.join(' ')
-      return print(await core.api.send(sendArgs(message, flags)))
+      const sent = await core.api.send(sendArgs(message, flags))
+      if (!codexTerminal() || !/^[\w.-]+$/.test(sent.run_id ?? '') || !['queued', 'running'].includes(sent.state)) return print(sent)
+      return print({ ...sent, wait_command: codexWait(sent.run_id), hint: `Run wait_command now. ${CODEX_WAIT}` })
     }
     case 'ask': {
       // send + wait in one command, for a client that runs shell commands but has no MCP

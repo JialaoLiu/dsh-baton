@@ -172,3 +172,22 @@ test('ask through a goal: a stopped goal is reported as done, not as a run witho
   })
 })
 
+
+test('Codex CLI keeps a single foreground wait across terminal yields and timeouts', async () => {
+  await withHost(({ method }) => ({ run_id: 'hrun-c', session_id: 'ses-c', state: 'running', timed_out: method === 'wait' }), async (run, calls) => {
+    for (const [args, env] of [[['--from', 'Codex'], {}], [[], { CODEX_THREAD_ID: 'example' }]]) {
+      const sent = JSON.parse((await run(['send', '--session', 'ses-c', ...args, 'job'], env)).out)
+      assert.match(sent.hint, /foreground/)
+      assert.match(sent.hint, /write_stdin/)
+      assert.match(sent.hint, /Do not poll/)
+      assert.match(sent.wait_command, /wait hrun-c --from codex/)
+    }
+    assert.equal(calls.some(c => c.method === 'wait'), false)
+    const result = JSON.parse((await run(['wait', 'hrun-c', '--from', 'codex', '--timeout', '1'])).out)
+    assert.match(result.hint, /wait hrun-c/)
+    assert.match(result.hint, /Do not poll/)
+    assert.equal(calls.filter(c => c.method === 'wait').length, 1)
+    const other = JSON.parse((await run(['send', '--session', 'ses-c', '--from', 'dot', 'hi'])).out)
+    assert.equal(other.wait_command, undefined)
+  })
+})

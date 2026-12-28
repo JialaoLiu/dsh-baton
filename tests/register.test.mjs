@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { autoRegister, harnessRuntime, findNode, readClaudeEntry, readCodexEntry, editClaudeConfig, editCodexConfig, editAntigravityConfig, codexHookBlockFor, compareVersions, nodeVersionOk } from '../src/register.mjs'
+import { autoRegister, harnessRuntime, bundledNode, findNode, readClaudeEntry, readCodexEntry, editClaudeConfig, editCodexConfig, editAntigravityConfig, codexHookBlockFor, compareVersions, nodeVersionOk } from '../src/register.mjs'
 
 const REPO = path.resolve(import.meta.dirname, '..')
 const VERSION = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8')).version
@@ -238,7 +238,56 @@ test('a git checkout is registered where it is, without a copy', () => {
   } finally { s.done() }
 })
 
-test('without a Node.js of its own, the server runs on Harness in Node mode', () => {
+test('the Node.js inside Harness comes before the app binary, and old entries move to it', () => {
+  const s = sandbox({ antigravity: true })
+  try {
+    const exe = path.join(s.dir, 'DeepSeek Harness')
+    const inside = path.join(s.dir, 'node')
+    fs.writeFileSync(exe, ''); fs.writeFileSync(inside, '')
+    const script = path.join(s.app, 'src', 'server.mjs')
+    const old = { find: () => null, fallback: harnessRuntime(exe) }
+    const now = { ...old, bundled: () => inside }
+    const entries = () => [readClaudeEntry(fs.readFileSync(s.claudeFile, 'utf8')), readCodexEntry(fs.readFileSync(s.codexFile, 'utf8')), readClaudeEntry(fs.readFileSync(s.antigravityFile, 'utf8'))]
+    // As 0.7.1 wrote them, with a setting of the user's in one.
+    assert.equal(s.run(old).runtime, 'harness')
+    const mine = JSON.parse(fs.readFileSync(s.claudeFile, 'utf8'))
+    mine.mcpServers['dsh-baton'].env.DSH_BATON_BACKEND = 'host'
+    fs.writeFileSync(s.claudeFile, JSON.stringify(mine))
+    const r = s.run(now)
+    assert.equal(r.runtime, 'node')
+    assert.deepEqual(states(r), { claude: 'registered', codex: 'registered', antigravity: 'registered' })
+    assert.deepEqual(entries(), [{ command: inside, args: [script], env: { DSH_BATON_BACKEND: 'host' } }, { command: inside, args: [script] }, { command: inside, args: [script] }])
+    assert.deepEqual(states(s.run(now)), { claude: 'unchanged', codex: 'unchanged', antigravity: 'unchanged' })
+    // An entry that starts another copy keeps that copy.
+    const clone = path.join(s.pkg, 'src', 'server.mjs')
+    fs.writeFileSync(s.codexFile, editCodexConfig('', { ...harnessRuntime(exe), args: [clone] }))
+    s.run(now)
+    assert.deepEqual(readCodexEntry(fs.readFileSync(s.codexFile, 'utf8')), { command: inside, args: [clone] })
+    // The user's own Node.js still comes first.
+    fs.rmSync(s.codexFile)
+    s.run({ ...now, find: () => process.execPath })
+    assert.equal(readCodexEntry(fs.readFileSync(s.codexFile, 'utf8')).command, process.execPath)
+  } finally { s.done() }
+})
+
+test('finds the Node.js inside the Harness app', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-bundled-'))
+  try {
+    const win = process.platform === 'win32'
+    const mac = process.platform === 'darwin'
+    const exe = mac ? path.join(dir, 'Contents', 'MacOS', 'DeepSeek Harness') : path.join(dir, 'DeepSeek Harness.exe')
+    const node = path.join(dir, ...(mac ? ['Contents', 'Resources'] : ['resources']), 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', win ? 'node.exe' : 'node')
+    assert.equal(bundledNode(exe, { version: () => 'v24.22.3' }), null)
+    fs.mkdirSync(path.dirname(node), { recursive: true })
+    fs.writeFileSync(node, '')
+    assert.equal(bundledNode(exe, { version: () => 'v24.22.3' }), node)
+    // Too old, or it does not run.
+    assert.equal(bundledNode(exe, { version: () => 'v20.1.0' }), null)
+    assert.equal(bundledNode(exe, { version: () => '' }), null)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('without any plain Node.js, the server runs on Harness in Node mode', () => {
   const s = sandbox()
   try {
     const exe = path.join(s.dir, 'DeepSeek Harness')

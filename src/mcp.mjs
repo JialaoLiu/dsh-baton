@@ -114,6 +114,7 @@ const followCommand = (sid, until = 'goal', cursor, everyMin) => (/^[\w.-]+$/.te
 const QUEUE_HINT = () => !listsHidden()
   ? 'While this message waits in the session\'s queue behind a running turn, you can change it: dsh_call {name: "dsh_update_queued", arguments: {run_id, action: "edit" (with message) | "remove" | "steer"}}. It is not in your tool list; dsh_call reaches it.'
   : 'While this message waits in the session\'s queue behind a running turn, you can change it with dsh_update_queued {run_id, action: "edit" (with message) | "remove" | "steer"}.'
+const STARTING_NOTE = 'Harness has taken this message out of the queue and is starting on it (it may compact a long session first), so it can no longer be edited, removed or steered there. Nothing is wrong: keep waiting.'
 const GOAL_WAIT_HINT = (how) => `In a session with a Harness goal (a message starting with /goal sets one) the wait goes on until the goal stops; add ${how} only when the user asked for progress reports.`
 const FOLLOW_COMMAND_HINT = ' Your client wakes you when a background command exits, so run follow_command that way instead of calling dsh_wait with session_id: it ends at the next report, with no polling.'
 // Several runs in parallel: one dsh_wait for all of them, so whichever ends first is dealt with
@@ -428,7 +429,8 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { run_id: str('Run id from dsh_send'), session_id: str('Session id, when you have no run_id (for example to look at a session whose goal you follow)'), tail: int('How many recent events of a run', 5) } },
     run: async (a) => {
       const st = clip(await core.api.status({ tail: 5, ...a }))
-      return a.run_id && st?.state === 'queued' ? { ...st, queue_hint: QUEUE_HINT() } : st
+      if (!a.run_id || st?.state !== 'queued') return st
+      return st.starting ? { ...st, starting_note: STARTING_NOTE } : { ...st, queue_hint: QUEUE_HINT() }
     },
   },
   {

@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { ROOT, VERSION, config, hostAvailable, hostVersionSeen as versionOfHost, versionWarning } from './core.mjs'
-import { appDir, installApp, rewrite, harnessRuntime, stableNodePath, claudeConfigPath, codexConfigPath, antigravityConfigPath, editClaudeConfig, editCodexConfig, editAntigravityConfig, removeCodexHookBlock, noteCodexToolTimeout, readCodexToolTimeout } from './register.mjs'
+import { appDir, installApp, rewrite, harnessRuntime, bundledNode, stableNodePath, claudeConfigPath, codexConfigPath, antigravityConfigPath, editClaudeConfig, editCodexConfig, editAntigravityConfig, removeCodexHookBlock, noteCodexToolTimeout, readCodexToolTimeout } from './register.mjs'
 
 export { appDir, installApp, stableNodePath, claudeConfigPath, codexConfigPath, editClaudeConfig, editCodexConfig }
 
@@ -107,7 +107,8 @@ export async function setup({ remove = false } = {}) {
   // The same version is already in place (the Harness plugin copied it, say): leave it.
   const copy = !remove && inNpxCache() && !sameVersionAt(appDir())
   const root = !remove && inNpxCache() ? (copy ? installApp(ROOT) : appDir()) : ROOT
-  const runtime = process.versions.electron ? harnessRuntime(process.execPath) : { command: stableNodePath() }
+  const bundled = process.versions.electron ? bundledNode(process.execPath) : null
+  const runtime = !process.versions.electron ? { command: stableNodePath() } : bundled ? { command: bundled } : harnessRuntime(process.execPath)
   const entry = remove ? null : { ...runtime, args: [path.join(root, 'src', 'server.mjs')] }
   const lines = []
   if (root !== ROOT) lines.push(copy ? `Installed dsh-baton to ${root}` : `dsh-baton ${VERSION} is already in ${root}`)

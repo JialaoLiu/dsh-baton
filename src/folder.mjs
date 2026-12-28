@@ -16,7 +16,10 @@ const codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), '.code
 const DAYS_SEARCHED = 120
 const found = new Map()
 
-const newestFirst = (dir) => { try { return fs.readdirSync(dir).filter((n) => /^\d+$/.test(n)).sort().reverse() } catch { return [] } }
+// Real folders only. A day moved to another drive and linked back is left out: reading it while
+// that drive does not answer would stop this whole server, and unplugged it would fail the send.
+const newestFirst = (dir) => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && /^\d+$/.test(e.name)).map((e) => e.name).sort().reverse() } catch { return [] } }
+const recordIn = (dir, threadId) => { try { return fs.readdirSync(dir, { withFileTypes: true }).find((e) => e.isFile() && e.name.endsWith(`-${threadId}.jsonl`))?.name } catch { return undefined } }
 
 // sessions/<yyyy>/<mm>/<dd>/rollout-<time>-<thread id>.jsonl, newest days first.
 function codexThreadCwd(threadId) {
@@ -27,7 +30,7 @@ function codexThreadCwd(threadId) {
   for (const y of newestFirst(root)) for (const m of newestFirst(path.join(root, y))) for (const d of newestFirst(path.join(root, y, m))) {
     if (++days > DAYS_SEARCHED) return undefined
     const dir = path.join(root, y, m, d)
-    const file = fs.readdirSync(dir).find((n) => n.endsWith(`-${threadId}.jsonl`))
+    const file = recordIn(dir, threadId)
     if (!file) continue
     try {
       const fd = fs.openSync(path.join(dir, file), 'r')

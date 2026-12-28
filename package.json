@@ -1,6 +1,6 @@
 {
   "name": "dsh-baton-mcp",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "mcpName": "io.github.JialaoLiu/dsh-baton",
   "description": "Pass the baton from Claude Code, Codex, Antigravity or any MCP client to a local DeepSeek Harness: an MCP server that hands off tasks, continues a specific session, shows the run live in Harness and hands the result back when it is done.",
   "type": "module",
@@ -40,6 +40,7 @@
   "license": "MIT",
   "scripts": {
     "test": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "test:fast": "node --test --test-concurrency=4 tests/*.test.mjs",
     "test:live": "node tests/live.mjs",
     "prepublishOnly": "node scripts/version.mjs"
   },

@@ -659,10 +659,21 @@ export function compareVersions(a, b) {
   return (String(b).includes('-') ? 1 : 0) - (String(a).includes('-') ? 1 : 0)
 }
 
-// Without a Node.js of the user's own, the server runs on Harness's: the app binary in
+// The last resort without any plain Node.js: the server runs on the app binary itself in
 // Node mode, the way Harness runs its own scripts. Its path is the app's own (it moves
 // only if the app does), and if it ever breaks, the next Harness start rewrites it.
 export const harnessRuntime = (exe) => ({ command: exe, env: { ELECTRON_RUN_AS_NODE: '1' } })
+
+// The plain Node.js that ships inside the Harness app (0.3.0), given the app's own binary.
+// It comes before harnessRuntime: a client that starts that binary without the variable
+// reaching it opens the Harness window instead of the server (issue #10); this one has no
+// window to open. Null when this Harness has none, or it does not run.
+export function bundledNode(exe, { platform = process.platform, version = nodeVersion } = {}) {
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const resources = platform === 'darwin' ? p.join(p.dirname(exe), '..', 'Resources') : p.join(p.dirname(exe), 'resources')
+  const node = p.join(resources, 'runtime', 'primary-runtime', 'dependencies', 'node', 'bin', platform === 'win32' ? 'node.exe' : 'node')
+  return fs.existsSync(node) && nodeVersionOk(version(node)) ? node : null
+}
 
 // Run by the Harness plugin when it is switched on (and on every Harness start, so a
 // plugin update brings the server along). `root` holds the MCP server package: the repo
@@ -672,9 +683,11 @@ export const harnessRuntime = (exe) => ({ command: exe, env: { ELECTRON_RUN_AS_N
 //   - An entry that already starts this server, or a working one that starts another copy
 //     (a clone, say), is left alone; a missing or broken one is (re)written.
 //   - It starts the server with the user's Node.js when there is a new enough one, else
-//     with `fallback` (Harness's own runtime, see harnessRuntime).
+//     with the one inside Harness (`bundled`, see bundledNode), else with `fallback` (the
+//     app binary, see harnessRuntime). An entry on the app binary moves to a plain Node.js
+//     as soon as there is one.
 // Never throws: the result says what happened to each client.
-export function autoRegister({ root, home = os.homedir(), env = process.env, node = null, harnessDir = null, fallback = null, find = findNode, app = appDir(batonHome(env, home)) } = {}) {
+export function autoRegister({ root, home = os.homedir(), env = process.env, node = null, harnessDir = null, bundled = () => null, fallback = null, find = findNode, app = appDir(batonHome(env, home)) } = {}) {
   const result = { ok: false, version: versionOf(root), clients: [], error: null, node: null, runtime: null, codexHook: null }
   try {
     let serverRoot = root
@@ -691,12 +704,13 @@ export function autoRegister({ root, home = os.homedir(), env = process.env, nod
     // directories suggest) is the user's own choice and resolved on the client's PATH: kept.
     // Harness's own binary only works in Node mode.
     const bare = (cmd) => !/[\\/]/.test(cmd)
+    const onApp = (e) => Boolean(fallback) && path.resolve(e.command) === path.resolve(fallback.command)
     const works = (e) => {
       if (!e?.command) return false
       // `node /old/path/server.mjs` with that file gone is still broken.
       if (bare(e.command)) return !e.args?.[0] || bare(e.args[0]) || fs.existsSync(e.args[0])
       if (!fs.existsSync(e.command) || !e.args?.[0] || !fs.existsSync(e.args[0])) return false
-      return !fallback || path.resolve(e.command) !== path.resolve(fallback.command) || e.env?.ELECTRON_RUN_AS_NODE === '1'
+      return !onApp(e) || e.env?.ELECTRON_RUN_AS_NODE === '1'
     }
     const list = clients(env, home)
     // Whether Codex's table already had tool_timeout_sec: one written now (below, or with a
@@ -705,6 +719,13 @@ export function autoRegister({ root, home = os.homedir(), env = process.env, nod
     let hadTimeout = false
     try { hadTimeout = readCodexToolTimeout(fs.readFileSync(codexFile, 'utf8')) !== null } catch { /* no config yet */ }
     let launch = node ? { command: node } : null
+    const pickLaunch = () => {
+      if (!launch) {
+        const found = find({ env, exclude: [harnessDir] }) ?? bundled()
+        launch = found ? { command: found } : fallback
+      }
+      return launch
+    }
     for (const c of list) {
       if (!c.present) { result.clients.push({ id: c.id, label: c.label, state: 'not-installed' }); continue }
       try {
@@ -715,14 +736,16 @@ export function autoRegister({ root, home = os.homedir(), env = process.env, nod
           : text.includes(`"${OLD_NAME}"`) && JSON.parse(text.replace(/^\uFEFF/, '')).mcpServers?.[OLD_NAME]
         if (!legacy && works(current)) {
           const same = !bare(current.command) && path.resolve(current.args[0]) === path.resolve(script)
+          if (!bare(current.command) && onApp(current) && pickLaunch() !== fallback) {
+            // Only what runs the server changes, not which copy.
+            rewrite(c.file, (t) => c.edit(t, { ...launch, args: current.args }))
+            result.clients.push({ id: c.id, label: c.label, state: 'registered' })
+            continue
+          }
           result.clients.push({ id: c.id, label: c.label, state: same ? 'unchanged' : 'kept', script: current.args[0] })
           continue
         }
-        if (!launch) {
-          const found = find({ env, exclude: [harnessDir] })
-          launch = found ? { command: found } : fallback
-        }
-        if (!launch) { result.clients.push({ id: c.id, label: c.label, state: 'failed', error: 'no-node' }); continue }
+        if (!pickLaunch()) { result.clients.push({ id: c.id, label: c.label, state: 'failed', error: 'no-node' }); continue }
         rewrite(c.file, (t) => c.edit(t, { ...launch, args: [script] }))
         result.clients.push({ id: c.id, label: c.label, state: 'registered' })
       } catch (e) {
