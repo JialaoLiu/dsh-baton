@@ -60,6 +60,7 @@ const USAGE = `Usage: dsh-baton <command> [args]
                                                           session with a Harness goal, until the goal stops
   follow <session_id> [--until goal|turn] [--every 10m] [--cursor <c>] [--timeout <seconds>]
                                                           follow a session's Harness goal without sending; print the next report
+  archive <session_id> [session_id ...]                   archive idle sessions by id
   rename <session_id> <title>                             rename a session
   rename-workspace <workspace_id|dir> <title>             rename a workspace (sidebar title)
   activity <session_id>                                   what the session is doing now (turn, sub-agents, jobs)
@@ -293,6 +294,12 @@ async function main() {
       if (bySession ? !rest[0] : !rest[0] || /^[[{]/.test(rest[0])) throw new Error(`Usage: dsh-baton answer <run_id> '<answers JSON>', or dsh-baton answer --session <session_id> '<answers JSON>'`)
       const given = JSON.parse(rest.slice(bySession ? 0 : 1).join(' '))
       return print(await core.api.answer({ ...(Array.isArray(given) ? { answers: given } : given), ...(bySession ? { session_id: bySession } : { run_id: rest[0] }) }))
+    }
+    case 'archive': {
+      if (!argv.length || argv.some((id) => id.startsWith('-'))) throw new Error('Usage: dsh-baton archive <session_id> [session_id ...]')
+      const result = await core.api.archive_session(argv.length === 1 ? { session_id: argv[0] } : { session_ids: argv })
+      if ((result.results ?? [result]).some((r) => !r.archived)) process.exitCode = 1
+      return print(result)
     }
     case 'rename':
       return print(await core.api.rename_session({ session_id: rest[0], title: rest.slice(1).join(' ') }))

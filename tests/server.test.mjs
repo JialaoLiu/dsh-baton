@@ -38,7 +38,7 @@ test('initialize, tools/list and an unreachable-host tool call', async () => {
   const names = byId[2].result.tools.map((t) => t.name)
   for (const n of ['dsh_send', 'dsh_wait', 'dsh_cancel', 'dsh_answer', 'dsh_status', 'dsh_call']) assert.ok(names.includes(n), n)
   // Rarely used tools stay out of the list (a shorter list costs every request less); dsh_call reaches them.
-  for (const n of ['dsh_session_activity', 'dsh_rename_session', 'dsh_create_workspace', 'dsh_update_queued', 'dsh_list_runs']) assert.ok(!names.includes(n), n)
+  for (const n of ['dsh_session_activity', 'dsh_rename_session', 'dsh_archive_session', 'dsh_create_workspace', 'dsh_update_queued', 'dsh_list_runs']) assert.ok(!names.includes(n), n)
   assert.ok(byId[2].result.tools.find((t) => t.name === 'dsh_send').inputSchema.properties.checks)
   const ann = Object.fromEntries(byId[2].result.tools.map((t) => [t.name, t.annotations]))
   for (const [n, a] of Object.entries(ann)) assert.ok(a?.title && a.openWorldHint === false, n)

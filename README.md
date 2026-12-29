@@ -260,10 +260,19 @@ The server's MCP instructions are a single sentence; how to hand over, wait and 
 | `dsh_update_queued` | Codex: through `dsh_call`. Change a message still waiting in the queue of a busy session, by its `run_id`: `edit` its text, `remove` it, or `steer` it into the running turn now. Once it has reached the conversation it can no longer be changed |
 | `dsh_card` | Codex: through `dsh_call`. With Harness's Personalized recommendations plugin on (and not in PTC mode), a reply may end with a card: a page to create, or a built-in plugin to enable. Only the Harness window shows it, so `dsh_wait`, `wait_command` and `dsh_status` return it as `card` (`kind`, `title`, `brief`, `details`, `state`, `choices`), and the main agent asks you. On your answer it acts as the card's button does: `create` (with `slot` or `custom_location` to put the page elsewhere), `enable`, `not_now`, `cancel`, `undo` or `restore`. Creating a page takes minutes and many tokens |
 | `dsh_cancel` | Stop everything a session is doing, by `run_id` or `session_id`: turn, sub-agents, jobs. Harness also drops the messages waiting in its queue; their runs end as `cancelled` |
+| `dsh_archive_session` | In Codex, use `dsh_call` to archive idle sessions by ID. History is kept and sessions can be restored in Harness |
 | `dsh_rename_session` | Codex: through `dsh_call`. Rename a session |
 | `dsh_rename_workspace` | Codex: through `dsh_call`. Rename a workspace (sidebar title only; the folder is not moved) |
 | `dsh_list_runs` | Codex: through `dsh_call`. Recent runs, optionally of one session |
-| `dsh_call` | Calls any `dsh_*` tool by name: the less used tools (create and rename workspace, rename session, session activity, update queued, list runs) are not in the tool list, to keep every request short, and are reached this way; also for a conversation whose tool list predates an update. An unknown name lists the tools |
+| `dsh_call` | Calls any `dsh_*` tool by name: the less used tools (create and rename workspace, rename session, archive sessions, session activity, update queued, list runs) are not in the tool list, to keep every request short, and are reached this way; also for a conversation whose tool list predates an update. An unknown name lists the tools |
+
+To archive one session in the background from Codex, pass this to `dsh_call`.
+
+```json
+{"name":"dsh_archive_session","arguments":{"session_id":"session-xxxx"}}
+```
+
+For a batch, replace `arguments` with `{"session_ids":["session-xxxx","session-yyyy"]}`. Only the listed IDs are considered, once each in order. Include child IDs explicitly. Harness unpins archived sessions. Check `archived` on a single result or each entry in `results`. Already archived sessions return `already_archived: true`. A refusal includes an `error`. This requires a running host and never launches Harness or cancels work. After a disconnect, check `dsh_session_activity`.
 
 </details>
 
@@ -289,6 +298,7 @@ dsh-baton status hrun-xxxx
 dsh-baton follow session-xxxx --until turn --every 10m   # a session's Harness goal: blocks until the next report
 dsh-baton activity session-xxxx       # running turn, sub-agents, background jobs
 dsh-baton cancel --session session-xxxx
+dsh-baton archive session-xxxx session-yyyy
 dsh-baton rename session-xxxx "New title"
 dsh-baton rename-workspace ~/code/new-app "New name"
 ```

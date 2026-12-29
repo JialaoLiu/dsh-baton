@@ -5,7 +5,8 @@
 //   has an idle session now continues that session, and a busy one is never taken.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import path from 'node:path'
 import os from 'node:os'
 import fs from 'node:fs'
@@ -36,9 +37,18 @@ async function fakeHost(state) {
       const session_id = p.session_id ?? `s${++sessions}`
       return reply({ run_id: `hrun-${++runs}`, session_id, state: 'queued', mode: p.mode ?? 'followup' })
     }
+    if (req.method === 'archive_session') {
+      if (!state.archived) return c.end(JSON.stringify({ id: req.id, error: 'Unknown method: archive_session' }) + '\n')
+      const archive = (session_id) => {
+        if (state.busy?.[session_id]) return { session_id, archived: false, error: 'busy' }
+        state.archived.push(session_id)
+        return { session_id, archived: true }
+      }
+      return reply(p.session_ids ? { results: p.session_ids.map(archive) } : archive(p.session_id))
+    }
     if (req.method === 'status' && p.session_id) {
       if (state.gone?.includes(p.session_id)) return c.end(JSON.stringify({ id: req.id, error: `Unknown session: ${p.session_id}` }) + '\n')
-      return reply({ session_id: p.session_id, busy: !!state.busy?.[p.session_id], activity: [], bridge_runs: [], turn_running: false })
+      return reply({ session_id: p.session_id, busy: !!state.busy?.[p.session_id], archived: state.archived?.includes(p.session_id), activity: [], bridge_runs: [], turn_running: false })
     }
     if (req.method === 'status') return reply({ run_id: p.run_id, session_id: 's1', state: state.run?.[p.run_id] ?? 'running' })
     if (req.method === 'wait') { waits.push(p); return setTimeout(() => reply({ run_id: p.run_id, session_id: 's1', state: 'running', timed_out: true }), 200) }
@@ -78,6 +88,48 @@ async function session(host, { clientName = 'claude-code', cwd, env = {} }, call
 }
 
 const send = (args, meta) => ({ name: 'dsh_send', args: { message: 'task', ...args }, ...(meta ? { meta } : {}) })
+
+test('archive via dsh_call prevents reuse; a direct batch reports partial success', async () => {
+  const host = await fakeHost({ archived: [], busy: { other: true } })
+  try {
+    const [first, archived, next, batch] = await session(host, { cwd: host.dir }, [
+      send({}),
+      { name: 'dsh_call', args: { name: 'dsh_archive_session', arguments: { session_id: 's1' } } },
+      send({}),
+      { name: 'dsh_archive_session', args: { session_ids: ['s2', 'other'] } },
+    ])
+    assert.equal(first.session_id, 's1')
+    assert.deepEqual(archived, { session_id: 's1', archived: true })
+    assert.equal(next.session_id, 's2')
+    assert.deepEqual(batch.results, [{ session_id: 's2', archived: true }, { session_id: 'other', archived: false, error: 'busy' }])
+    assert.equal(host.sends.length, 2)
+  } finally { host.close() }
+})
+
+test('archive needs a compatible running host and never falls back to headless', async () => {
+  const host = await fakeHost({})
+  const calls = [{ name: 'dsh_archive_session', args: { session_id: 's1' } }]
+  try {
+    const [old] = await session(host, {}, calls)
+    assert.match(old.error, /too old to archive sessions/)
+    const [offline] = await session(host, { env: { DSH_BATON_BACKEND: 'headless' } }, calls)
+    assert.match(offline.error, /Archiving needs/)
+    assert.equal(host.sends.length, 0)
+  } finally { host.close() }
+})
+
+test('archive CLI prints per-session results and exits nonzero on a refusal', async () => {
+  const state = { archived: [], busy: { other: true } }
+  const host = await fakeHost(state)
+  const cli = (...ids) => promisify(execFile)(process.execPath, [path.join(path.dirname(SERVER), 'cli.mjs'), 'archive', ...ids],
+    { env: { ...process.env, DSH_BATON_BACKEND: 'host', DSH_BATON_SOCKET: host.sock, DSH_BATON_HOME: host.dir } })
+  try {
+    assert.deepEqual(JSON.parse((await cli('s1')).stdout), { session_id: 's1', archived: true })
+    await assert.rejects(cli('s2', 'other'), (e) => e.code === 1 && JSON.parse(e.stdout).results[1].error === 'busy')
+    await assert.rejects(cli('s3', '--force'), /Usage:/)
+    assert.deepEqual(state.archived, ['s1', 's2'])
+  } finally { host.close() }
+})
 
 test('a new task for the same folder continues the idle session; a busy one is not taken', async () => {
   const state = { busy: {} }
