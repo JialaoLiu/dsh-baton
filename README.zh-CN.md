@@ -260,10 +260,19 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 | `dsh_update_queued` | Codex 里经 `dsh_call` 调用。按 `run_id` 修改还在忙碌对话队列里等待的消息：`edit` 改文字，`remove` 撤回，`steer` 立刻插进正在跑的回合。消息一旦进入对话就改不了了 |
 | `dsh_card` | Codex 里经 `dsh_call` 调用。Harness 打开“个性化推荐”插件后（PTC 模式下没有卡片），回答末尾可能带一张卡片：建议创建一个页面，或建议启用一个内置插件。卡片只显示在 Harness 窗口里，所以 `dsh_wait`、`wait_command` 和 `dsh_status` 会把它作为 `card` 返回（`kind`、`title`、`brief`、`details`、`state`、`choices`），由主 Agent 问你。按你的回答，它做的就是卡片按钮做的事：`create`（用 `slot` 或 `custom_location` 换个位置）、`enable`、`not_now`、`cancel`、`undo` 或 `restore`。创建页面要几分钟，也会用掉不少 token |
 | `dsh_cancel` | 按 `run_id` 或 `session_id` 停掉整个对话的工作：当前回合、子智能体、后台任务。Harness 会同时清掉队列里等待的消息，这些运行记为 `cancelled` |
+| `dsh_archive_session` | Codex 里经 `dsh_call` 调用。按 ID 归档指定的空闲对话，保留记录，可在 Harness 中恢复 |
 | `dsh_rename_session` | Codex 里经 `dsh_call` 调用。给对话改名 |
 | `dsh_rename_workspace` | Codex 里经 `dsh_call` 调用。给工作区改名（只改侧边栏标题，不动文件夹） |
 | `dsh_list_runs` | Codex 里经 `dsh_call` 调用。列出最近的运行，可按会话筛选 |
-| `dsh_call` | 按名字调用任意 `dsh_*` 工具：不常用的工具（新建和重命名工作区、重命名对话、对话动态、修改排队消息、运行列表）不再出现在工具列表里，好让每次请求更短，改由这里调用；对话的工具列表还是更新前的旧版时也用它。名字不存在时会列出所有可用工具 |
+| `dsh_call` | 按名字调用任意 `dsh_*` 工具：不常用的工具（新建和重命名工作区、重命名对话、归档对话、对话动态、修改排队消息、运行列表）不再出现在工具列表里，好让每次请求更短，改由这里调用；对话的工具列表还是更新前的旧版时也用它。名字不存在时会列出所有可用工具 |
+
+在 Codex 里后台归档一个对话，调用 `dsh_call` 时传入以下参数。
+
+```json
+{"name":"dsh_archive_session","arguments":{"session_id":"session-xxxx"}}
+```
+
+批量时把 `arguments` 换成 `{"session_ids":["session-xxxx","session-yyyy"]}`。只处理明确列出的 ID，按首次出现顺序去重。子对话需单独列出。Harness 归档时会取消该对话的置顶。单条检查 `archived`，批量逐项检查 `results`。已归档会返回 `already_archived: true`，忙碌等拒绝原因见 `error`。需要宿主插件正在运行，不会启动 Harness 或取消任务。连接中断后可用 `dsh_session_activity` 核对状态。
 
 </details>
 
@@ -289,6 +298,7 @@ dsh-baton status hrun-xxxx
 dsh-baton follow session-xxxx --until turn --every 10m   # 跟进会话的 Harness 目标：阻塞到下一份报告
 dsh-baton activity session-xxxx       # 正在跑的回合、子智能体、后台任务
 dsh-baton cancel --session session-xxxx
+dsh-baton archive session-xxxx session-yyyy
 dsh-baton rename session-xxxx 新标题
 dsh-baton rename-workspace ~/code/new-app 新名字
 ```

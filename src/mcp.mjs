@@ -527,6 +527,19 @@ const TOOLS = [
     run: (a, ctx) => core.api.card(a, ctx),
   },
   {
+    name: 'dsh_archive_session',
+    hidden: true,
+    annotations: annotations('Archive sessions', EDIT),
+    description: 'Archive only the specified idle Harness sessions, keeping their history. Give exactly one of session_id or session_ids. Requires a running host. Never launches Harness or cancels work. Check archived and error for each result.',
+    inputSchema: {
+      type: 'object', minProperties: 1, maxProperties: 1, additionalProperties: false, properties: {
+        session_id: str('One session id'),
+        session_ids: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 }, description: 'Explicit ids to archive in order, ignoring duplicates' },
+      },
+    },
+    run: (a, ctx) => core.api.archive_session(a, ctx),
+  },
+  {
     name: 'dsh_rename_session',
     hidden: true, // not in Codex's tools/list; reachable directly or through dsh_call
     annotations: annotations('Rename session', EDIT),
@@ -587,7 +600,7 @@ const catalog = () => TOOLS.filter((t) => t.name !== 'dsh_call').map((t) => ({
 TOOLS.push({
   name: 'dsh_call',
   annotations: annotations('Call dsh-baton tool by name', hints(false, true, false)),
-  description: 'Call a dsh-baton tool this conversation does not list, by name: dsh_update_queued (change a queued message), dsh_list_runs, dsh_session_activity, dsh_create_workspace, dsh_rename_session, dsh_rename_workspace, or one an update added. Same code as a direct call. An unknown name changes nothing and lists every tool with its schema.',
+  description: 'Call a dsh-baton tool this conversation does not list, by name: dsh_update_queued (change a queued message), dsh_list_runs, dsh_session_activity, dsh_create_workspace, dsh_rename_session, dsh_archive_session, dsh_rename_workspace, or one an update added. Same code as a direct call. An unknown name changes nothing and lists every tool with its schema.',
   inputSchema: {
     type: 'object', required: ['name'], properties: {
       name: str('Tool name'),

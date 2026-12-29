@@ -728,6 +728,10 @@ export const api = {
     await useHost({ signal })
     return tag('host', await hostCall('cancel', { run_id, session_id }, { timeoutMs: 40000, signal }))
   },
+  async archive_session(a, { signal } = {}) {
+    if (!(await useHost({ launch: false, signal }))) throw new Error('Archiving needs the dsh-baton-host plugin running inside DeepSeek Harness.')
+    return hostCall('archive_session', a, { signal, timeoutMs: 40000 }).catch(tooOld('archive_session', 'archive sessions'))
+  },
   async rename_session(a, { signal } = {}) {
     if (!(await useHost({ signal }))) throw new Error('Renaming needs the dsh-baton-host plugin running inside DeepSeek Harness.')
     return hostCall('rename_session', a, { signal })

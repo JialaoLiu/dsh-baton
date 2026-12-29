@@ -1069,6 +1069,7 @@ export function apply(ctx) {
 
   // archivedSessionIds may be any iterable, so read it through a Set.
   const isArchived = (sessionId) => new Set(registry.archivedSessionIds ?? []).has(sessionId)
+  const archiving = new Set()
 
   async function listSessions({ cwd, query, limit = 20, include_subagents = false } = {}) {
     const { items } = await controller.list({}, signal())
@@ -1191,6 +1192,12 @@ export function apply(ctx) {
 
   const clipText = (s, n) => (typeof s === 'string' && s.length > n ? `${s.slice(0, n)}…` : s ?? null)
 
+  // The wire view is the current goal itself (null when none). The projection cache
+  // wraps it in { current, seenGoalIds, failure }.
+  function currentGoal(v) {
+    return v && typeof v === 'object' && 'current' in v ? v.current : v
+  }
+
   // The session's current goal, null (none, or this Harness has no goals), or undefined when
   // the projection could not be read just now (not the same as no goal).
   async function goalOf(sessionId) {
@@ -1198,10 +1205,7 @@ export function apply(ctx) {
     if (typeof controller.projections !== 'function') return null
     try {
       const p = await controller.projections({ sessionId }, signal())
-      // The projection's wire view is the current goal itself (null when none); the stored
-      // state, as the projection cache keeps it, wraps it in { current, seenGoalIds, failure }.
-      const v = p?.values?.goal
-      current = v && typeof v === 'object' && 'current' in v ? v.current : v
+      current = currentGoal(p?.values?.goal)
     } catch { return undefined }
     const g = current?.goal
     if (!g?.id) return null
@@ -1954,9 +1958,11 @@ export function apply(ctx) {
     let workspace = null
     let workFolder = null
     // Harness never runs a prompt sent to an archived session: the run would stay queued forever.
-    if (sessionId && isArchived(sessionId)) {
-      throw new Error(`Session ${sessionId} is archived. Unarchive it in Harness, or start a new session with cwd or workspace_id.`)
+    function checkArchive() {
+      if (archiving.has(sessionId)) throw new Error(`Session ${sessionId} is being archived. Nothing was sent.`)
+      if (isArchived(sessionId)) throw new Error(`Session ${sessionId} is archived. Unarchive it in Harness, or start a new session with cwd or workspace_id.`)
     }
+    if (sessionId) checkArchive()
     if (!sessionId && !cwd && !workspace_id) throw new Error('A new session needs cwd or workspace_id. Pass session_id to continue an existing one.')
     const goalCmd = goalCommand(message)
     if (goalCmd?.kind === 'control') throw new Error(`Nothing was sent: dsh_send takes "/goal <objective>" or "/goal edit <objective>"; /goal ${goalCmd.word === 'show' ? '' : goalCmd.word} works only in the Harness window. dsh_status with session_id shows a session's goal.`)
@@ -2069,6 +2075,9 @@ export function apply(ctx) {
       events: [], finalText: null, turnEnd: null, error: null,
       ...(chosen.model ? { model: chosen.model } : {}),
     }
+    // An archive could have started while we were preparing the send. After remember()
+    // the run itself keeps archive_session out, even before prompt() resolves.
+    checkArchive()
     remember(run)
     // Harness answers the prompt once it has taken the message in; on a cold start (the first
     // session after a restart) that took 2 min 35 s, and the client sat in dsh_send all along
@@ -2212,6 +2221,56 @@ export function apply(ctx) {
     }
   }
 
+  async function archiveOne(session_id) {
+    try {
+      if (isArchived(session_id)) return { session_id, archived: true, already_archived: true }
+      const items = await sessionActivity(session_id)
+      if (!Array.isArray(items)) throw new Error('Cannot verify session activity.')
+      if (items.length) throw new Error('Session still has activity in Harness.')
+      // A quiet session can still have a queued message or an unfinished goal. Read
+      // both from the same snapshot, without opening a session or waking its agent.
+      const p = await controller.projections?.({ sessionId: session_id }, signal())
+      if (p === null) throw new Error('Session not found.')
+      const inbox = p?.values?.inbox
+      const admitting = p?.values?.admitting?.admitting ?? []
+      if (p?.kind !== 'sequenced' || !Array.isArray(inbox?.['next-turn']) || !Array.isArray(inbox?.['next-step']) || !Array.isArray(admitting)) {
+        throw new Error('Cannot verify the session queue.')
+      }
+      if (inbox['next-turn'].length || inbox['next-step'].length || admitting.length) throw new Error('Session has queued messages.')
+      const current = currentGoal(p.values.goal)
+      if (current != null && current.goal?.phase !== 'complete') throw new Error('Session has an unfinished goal.')
+      if (questions.has(session_id) || waitingSessions.has(session_id) || openApprovals.has(session_id)) {
+        throw new Error('Session is waiting for input or approval.')
+      }
+      if (activeRunsFor(session_id).length || turns.has(session_id) || archiving.has(session_id)) throw new Error('Session is busy.')
+      archiving.add(session_id)
+      try {
+        // Harness rechecks activity at the write. Never ask it to stop anything.
+        await registry.archiveSession(session_id)
+      } finally {
+        archiving.delete(session_id)
+      }
+      if (!isArchived(session_id)) throw new Error('Harness did not confirm the archive.')
+      return { session_id, archived: true }
+    } catch (error) {
+      return { session_id, archived: false, error: String(error?.message ?? error) }
+    }
+  }
+
+  async function archiveSession({ session_id, session_ids, ...extra }) {
+    const batch = session_ids !== undefined
+    const ids = batch ? session_ids : [session_id]
+    if (Object.keys(extra).length || (batch && session_id !== undefined) || !Array.isArray(ids) || !ids.length ||
+      ids.some((id) => typeof id !== 'string' || !id || id.trim() !== id)) {
+      throw new Error('Pass one exact session_id or a non-empty list of session_ids.')
+    }
+    if (typeof registry.archiveSession !== 'function' || registry.archivedSessionIds == null) throw new Error('This Harness does not support archiving sessions.')
+    if (!batch) return archiveOne(session_id)
+    const results = []
+    for (const id of new Set(ids)) results.push(await archiveOne(id))
+    return { results }
+  }
+
   async function renameSession({ session_id, title }) {
     if (!session_id || !title?.trim()) throw new Error('session_id and title are required')
     const result = await controller.rename({ sessionId: session_id, title: title.trim() })
@@ -2244,6 +2303,7 @@ export function apply(ctx) {
     wait,
     cancel,
     activity,
+    archive_session: archiveSession,
     rename_session: renameSession,
     rename_workspace: renameWorkspace,
     list_runs: ({ limit = 10, session_id } = {}) => [...runs.values()].reverse().filter((r) => !session_id || r.sessionId === session_id).slice(0, limit).map((r) => publicRun(r, 0)),

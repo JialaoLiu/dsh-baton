@@ -526,6 +526,104 @@ test('cancel stops the whole session through the archive stop path', async (t) =
   assert.deepEqual(r.queued_runs, [queued.run_id])
 })
 
+test('archive_session validates every id first, archives only named sessions and reports each result once', async (t) => {
+  const archived = ['old']
+  const h = startHost({ archived, queue: true, goal: { done: goalValue('complete') } }); t.after(h.close); await h.ready
+  const archive = (params) => h.call('archive_session', params)
+  await assert.rejects(archive({ session_id: 'done' }), /does not support/)
+  const calls = []
+  h.ctx.workspaceRegistry.archiveSession = async (...args) => {
+    calls.push(args)
+    if (args[0] === 'race') throw new Error('activity started')
+    archived.push(args[0])
+  }
+  for (const params of [{}, { session_id: ' ' }, { session_ids: [] }, { session_ids: 'done' },
+    { session_id: 'done', force: true }, { session_ids: ['done'], stopActivity: true },
+    { session_ids: ['done', ' old'] }, { session_ids: ['done', 1] }, { session_id: 'done', session_ids: ['old'] }]) {
+    await assert.rejects(archive(params), /session_id/)
+  }
+  assert.deepEqual(calls, [])
+  const { projections } = h.ctx.sessionController
+  h.ctx.sessionController.projections = (r) => r.sessionId === 'missing' ? null : projections(r)
+  assert.deepEqual(await archive({ session_id: 'done' }), { session_id: 'done', archived: true })
+  assert.equal((await h.call('status', { session_id: 'done' })).archived, true)
+  assert.deepEqual(await archive({ session_ids: ['old', 'missing', 'race', 'old', 'child', 'done'] }), { results: [
+    { session_id: 'old', archived: true, already_archived: true },
+    { session_id: 'missing', archived: false, error: 'Session not found.' },
+    { session_id: 'race', archived: false, error: 'activity started' },
+    { session_id: 'child', archived: true },
+    { session_id: 'done', archived: true, already_archived: true },
+  ] })
+  assert.deepEqual(calls, [['done'], ['race'], ['child']]) // never stopActivity
+  assert.deepEqual([h.calls.create, h.calls.prompt, h.calls.cancel, h.calls.stop], [[], [], [], []])
+})
+
+test('archive_session leaves busy sessions and unreadable queues alone, even without a Baton run', async (t) => {
+  const busy = ['turn', 'subagent', 'job', 'reminder']
+  const goal = { active: goalValue(), blocked: { current: goalValue('blocked') }, paused: goalValue('paused') }
+  const activity = (id) => busy.includes(id) ? [{ kind: id }] : id === 'unknown' ? null : []
+  const h = startHost({ queue: true, activity, goal }); t.after(h.close); await h.ready
+  const calls = []
+  h.ctx.workspaceRegistry.archiveSession = async (id) => calls.push(id)
+  h.emit(...S('waiting').status('waiting'))
+  h.emit(...S('started').turnStart(1))
+  h.emit('session/event', { id: 'approval' }, { type: 'approval/asked', data: { id: 'ap-1', toolName: 'bash' } })
+  h.inbox('queued')['next-turn'].push({})
+  h.inbox('steered')['next-step'].push({})
+  const { projections } = h.ctx.sessionController
+  h.ctx.sessionController.projections = async (r) => {
+    const p = await projections(r)
+    if (r.sessionId === 'unreadable') throw new Error('read failed')
+    if (r.sessionId === 'migrating') p.kind = 'migration-required'
+    if (r.sessionId === 'admitting') p.values.admitting = { admitting: [{}] }
+    if (r.sessionId === 'incomplete') delete p.values.inbox
+    return p
+  }
+  const ids = [...busy, ...Object.keys(goal), 'unknown', 'waiting', 'started', 'approval', 'queued', 'steered', 'unreadable', 'migrating', 'admitting', 'incomplete']
+  const { results } = await h.call('archive_session', { session_ids: ids })
+  assert.deepEqual(results.map((r) => r.session_id), ids)
+  assert.ok(results.every((r) => r.archived === false && r.error))
+  assert.deepEqual([calls, h.calls.stop, h.calls.cancel, h.calls.updateQueue], [[], [], [], []])
+})
+
+test('archive_session and send cannot leave a prompt on an archived session', async (t) => {
+  const archived = []
+  const preparing = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let first = true
+  const activity = (id) => {
+    if (id !== 'idle' || !first) return []
+    first = false
+    preparing.resolve()
+    return resume.promise
+  }
+  const h = startHost({ queue: true, archived, activity }); t.after(h.close); await h.ready
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  h.ctx.workspaceRegistry.archiveSession = async (id) => {
+    if (id !== 'idle') return archived.push(id)
+    entered.resolve()
+    await release.promise
+    archived.push(id)
+  }
+  await h.call('send', { session_id: 'queued', message: 'pending' })
+  h.inbox('queued')['next-turn'] = [] // the bridge run is still active
+  const refused = await h.call('archive_session', { session_id: 'queued' })
+  assert.equal(refused.archived, false)
+  const sending = h.call('send', { session_id: 'idle', message: 'before' })
+  await preparing.promise
+  const pending = h.call('archive_session', { session_id: 'idle' })
+  await entered.promise
+  try {
+    await assert.rejects(h.call('send', { session_id: 'idle', message: 'during' }), /being archived/)
+  } finally { release.resolve() }
+  assert.equal((await pending).archived, true)
+  resume.resolve([])
+  await assert.rejects(sending, /is archived/)
+  assert.deepEqual(archived, ['idle'])
+  assert.equal(h.calls.prompt.length, 1)
+})
+
 test('send refuses an archived session, and cancel settles a run that never started', async (t) => {
   const h = startHost({ archived: ['old'] }); t.after(h.close); await h.ready
   await assert.rejects(h.call('send', { session_id: 'old', message: 'x' }), /archived/)
