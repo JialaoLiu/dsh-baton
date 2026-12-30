@@ -274,6 +274,22 @@ To archive one session in the background from Codex, pass this to `dsh_call`.
 
 For a batch, replace `arguments` with `{"session_ids":["session-xxxx","session-yyyy"]}`. Only the listed IDs are considered, once each in order. Include child IDs explicitly. Harness unpins archived sessions. Check `archived` on a single result or each entry in `results`. Already archived sessions return `already_archived: true`. A refusal includes an `error`. As with archiving in the Harness window, Harness then cleans up a worktree the session made, unless its setting to keep worktrees is on. This requires a running host and never launches Harness or cancels work. A cancelled batch stops at the next session. After a disconnect, check `dsh_session_activity`.
 
+### Check a run without opening Harness
+
+When a run ends, the reply in your chat closes with a line dsh-baton counted itself, for example: *10 steps · 1 unsuccessful · 2 files changed · checks 2/2 · DSH tokens: 20k new input, 7.6k output, 428k cached*. Ask about any of it ("which step failed?", "which pages did it open?") and your agent looks up just that. The same numbers are in the `summary` view below: `steps` counts the tools it used (in PTC mode the tools inside `run_code`, not `run_code` itself), and `unsuccessful` counts a tool error or a nonzero bash exit marker at the end of the result. A wrapper and its unsuccessful child count only once. In errors, `later_ok` links a later successful call with identical arguments and tool in that turn. A grep miss can count too. Check the result before drawing conclusions. `files` and `checks` come from Baton evidence. A truncated or overlapping snapshot may be approximate.
+
+`tokens` is the change in the Harness session's reported new input, output and cache (reads plus writes) from the message's arrival to the end of its turn. It excludes separate child sessions. A queued or shared turn may include other work (`shared`). Don't add overlapping totals. Missing samples give null. For a goal of several rounds the receipt covers the first one only (`first_round_only`).
+
+Use `dsh_call` on any client for details. No extra tool needs to stay in the catalog.
+
+```json
+{"name":"dsh_trace","arguments":{"run_id":"hrun-xxxx","view":"errors"}}
+```
+
+Use `summary`, `errors`, `steps`, `sources`, `files` or `item`. For an item, copy its `id` (e.g. `E27`) and use `part` result (default), args or error for a tool. S and F identify sources and file references, C a saved check. Replace run_id with session_id and optional numeric turn for a session query. A run starts at its delivered prompt and stops at that turn's end. If its anchor is missing, the reader won't substitute the latest turn.
+
+Repeat the same request with `cursor` set to `next_cursor`. Lists default to 5 rows (limit 1–20), items to 1024 bytes (bytes 64–8192). `truncated` means more pages, `omitted` a preview, `truncated_at_source` an upstream limit. Missing data may be unavailable. A search hit or a mentioned URL is not a confirmed fetch. File references do not read local files or transfer images. Obvious credentials are masked before paging, but paths and other sensitive text can remain. Request only what you need. Requires a running compatible host. No log polling or extra checks.
+
 </details>
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/divider-dark.svg"><img src="./assets/readme/en/divider.svg" width="100%" alt=""></picture></p>
@@ -299,6 +315,9 @@ dsh-baton follow session-xxxx --until turn --every 10m   # a session's Harness g
 dsh-baton activity session-xxxx       # running turn, sub-agents, background jobs
 dsh-baton cancel --session session-xxxx
 dsh-baton archive session-xxxx session-yyyy
+dsh-baton trace hrun-xxxx steps
+dsh-baton trace hrun-xxxx item --id E27   # copy the id from steps or errors
+dsh-baton trace --session session-xxxx sources --turn 2
 dsh-baton rename session-xxxx "New title"
 dsh-baton rename-workspace ~/code/new-app "New name"
 ```

@@ -5,6 +5,7 @@ import path from 'node:path'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { evidenceCounts, receiptLine } from '../host/lib/trace.js'
 import * as evidence from './evidence.mjs'
 import {
   config, dshBin, dshCommand, hostAvailable, hostCall, hostFeatures, hostVersion,
@@ -390,12 +391,21 @@ const CARD_HINT = (card, runId) => {
   const call = runId ? `{"run_id": "${runId}", "choice": "<choice>"}` : `{"call_id": "${card.call_id}", "choice": "<choice>"}`
   return ` Harness offered a card below its reply (card: ${card.kind}, "${card.title}"); only the Harness window shows it, and final_text's "click below" means that card. Tell the user in a line or two what it offers (card.brief) and ask. When they answer, act on it for ${id}: dsh_card ${call}, or dsh_call {"name": "dsh_card", "arguments": ${call}} when your tool list lacks dsh_card; choice is one of ${card.choices.join(', ')}. A no ("不用了", "not now") is not_now.${card.kind === 'personalized_page' ? ' create builds a plugin page in Harness in the background, which takes minutes and many tokens; card.details.slot says where it goes (sidebar-left, sidebar-right or page) and the user may pick another (add "slot").' : card.kind === 'official_plugin' ? ' enable turns that Harness plugin on for every session.' : ''} If the user says nothing about it, leave it.`
 }
+// The user sees only this chat, so the run's numbers have to be in the reply. What a step did
+// costs the caller tokens to read: only when the user wants to know.
+const RECEIPT_START = ' The user cannot see Harness: '
+export const receiptHint = (r) => {
+  const line = receiptLine(r)
+  return line ? `${RECEIPT_START}end your reply with this line, translated into the user's language: "${line}". dsh_trace (via dsh_call) has every step, page and file: only if the user asks about them, not to check the work again.` : ''
+}
+// That part of a hint, for a client that gets its own wording of the rest.
+export const receiptPart = (hint) => { const i = hint?.indexOf(RECEIPT_START) ?? -1; return i < 0 ? '' : hint.slice(i) }
 export function endedHint(st) {
   const checks = st?.evidence?.checks
   const shared = (st?.card?.state === 'offered' && st.card.choices?.length ? CARD_HINT(st.card, st.run_id) : '') + (st?.left_running?.length ? LEFT_RUNNING_HINT(st.left_running) : '') + (st?.evidence?.same_folder_runs?.length ? SHARED_HINT(st.evidence.same_folder_runs) : '') + (st?.evidence?.changes?.truncated ? TRUNCATED_HINT : '') + (st?.evidence?.worktrees?.length ? WORKTREE_HINT(st.evidence.worktrees) : '') + (st?.approvals_allowed?.length ? APPROVALS_HINT(st.approvals_allowed) : '')
   const checked = st?.evidence?.checks_review === 'none' ? CHECKS_ONLY_HINT : ENDED_HINT
   const missing = checks?.some((c) => !c.passed && MISSING_TOOL.test(c.output_tail ?? ''))
-  const hint = (checks?.length ? checked : NO_CHECKS_HINT) + (missing ? ENV_HINT : '') + shared
+  const hint = (checks?.length ? checked : NO_CHECKS_HINT) + (missing ? ENV_HINT : '') + shared + receiptHint(st?.receipt)
   return st?.goal ? `${goalHint(st.goal, st.session_id)} ${hint}` : hint
 }
 
@@ -419,13 +429,19 @@ export const goalGoesOn = (st) => st?.state === 'completed' && !!st.session_id &
 export function throughGoal(run, f, { budget_ms = 180_000 } = {}) {
   const final = f.state === 'goal_ended' && run.evidence?.checks?.length
   const again = final && budget_ms >= 5000 ? evidence.recheck(config.batonHome, run.run_id, budget_ms) : null
+  // The numbers are those of the run's own round; the checks, the last ones run.
+  const receipt = run.receipt && f.state === 'goal_ended' ? {
+    ...run.receipt,
+    ...(again ? { checks: `${again.filter((c) => c.passed).length}/${again.length}` } : {}),
+    ...(f.rounds?.length > 1 ? { first_round_only: true } : {}),
+  } : null
   return {
     ...f, run_id: run.run_id,
     ...(final ? (again ? { checks: again, all_checks_passed: again.every((c) => c.passed) } : { checks: run.evidence.checks, checks_from: 'the end of the run\'s own round (no time left to run them again)' }) : {}),
     // A card the run's own round offered goes with it (it would be lost behind the goal's rounds).
     ...(run.card ? { card: run.card } : {}),
     // Going on through the run keeps the run's checks for the goal's end.
-    ...(f.hint ? { hint: f.hint.replaceAll(AGAIN, AGAIN.replace('session_id', 'run_id')) + (run.card?.state === 'offered' && run.card.choices?.length ? CARD_HINT(run.card, run.run_id) : '') } : {}),
+    ...(f.hint ? { hint: f.hint.replaceAll(AGAIN, AGAIN.replace('session_id', 'run_id')) + (run.card?.state === 'offered' && run.card.choices?.length ? CARD_HINT(run.card, run.run_id) : '') + receiptHint(receipt) } : {}),
   }
 }
 
@@ -498,7 +514,10 @@ function ended({ recent_events, message_preview, backend, ...st }) {
   if (outOfBalance(st)) return { ...out, hint: QUOTA_HINT }
   const stop = stopHint(st)
   if (stop) return { ...out, ...stop }
-  return { ...out, hint: endedHint(st) }
+  out.hint = endedHint(st)
+  // The hint has the numbers as a line, so they are not printed twice; throughGoal still reads them.
+  if (out.receipt) Object.defineProperty(out, 'receipt', { enumerable: false })
+  return out
 }
 
 
@@ -574,7 +593,7 @@ const withEvidence = (st) => {
   // The session moved into a worktree: later sends to it check that worktree too.
   const moved = ev?.worktrees?.at(-1)?.path
   if (moved && st.session_id) rememberWorkFolder(st.session_id, moved)
-  return ev ? { ...st, evidence: ev } : st
+  return ev ? { ...st, evidence: ev, ...(st.receipt ? { receipt: { ...st.receipt, ...evidenceCounts(ev) } } : {}) } : st
 }
 
 // An older plugin answers a method it does not have with "Unknown method": say to update it.
@@ -727,6 +746,10 @@ export const api = {
     if (run_id && !isHostRun(run_id)) return tag('headless', cancelRun(run_id))
     await useHost({ signal })
     return tag('host', await hostCall('cancel', { run_id, session_id }, { timeoutMs: 40000, signal }))
+  },
+  async trace(a, { signal } = {}) {
+    if (!(await useHost({ launch: false, signal }))) throw new Error('Trace needs a running dsh-baton-host.')
+    return hostCall('trace', a, { signal }).catch(tooOld('trace', 'read traces'))
   },
   async archive_session(a, { signal } = {}) {
     if (!(await useHost({ launch: false, signal }))) throw new Error('Archiving needs the dsh-baton-host plugin running inside DeepSeek Harness.')

@@ -600,14 +600,15 @@ const catalog = () => TOOLS.filter((t) => t.name !== 'dsh_call').map((t) => ({
 TOOLS.push({
   name: 'dsh_call',
   annotations: annotations('Call dsh-baton tool by name', hints(false, true, false)),
-  description: 'Call a dsh-baton tool this conversation does not list, by name: dsh_update_queued (change a queued message), dsh_list_runs, dsh_session_activity, dsh_create_workspace, dsh_rename_session, dsh_archive_session, dsh_rename_workspace, or one an update added. Same code as a direct call. An unknown name changes nothing and lists every tool with its schema.',
+  description: 'Call a tool this chat does not list, by name: dsh_update_queued (change a queued message), dsh_list_runs, dsh_session_activity, dsh_create_workspace, dsh_rename_session, dsh_archive_session, dsh_rename_workspace, or one an update added. dsh_trace: run_id or session_id. Unknown names list schemas.',
   inputSchema: {
     type: 'object', required: ['name'], properties: {
       name: str('Tool name'),
-      arguments: { type: 'object', description: 'Arguments for that tool, as its input schema describes them (see the list returned for an unknown name)', default: {} },
+      arguments: { type: 'object', description: 'That tool\'s arguments. dsh_trace view: summary, steps, errors, sources, files, item (id); page with cursor.', default: {} },
     },
   },
   run: (a, ctx) => {
+    if (a.name === 'dsh_trace') return core.api.trace(a.arguments ?? {}, ctx)
     const tool = TOOLS.find((t) => t.name === a.name && t.name !== 'dsh_call')
     if (!tool) throw new Error(`No dsh-baton tool named ${JSON.stringify(a.name ?? null)}. Available tools (call them with dsh_call {name, arguments} if this conversation does not show them):\n${JSON.stringify(catalog(), null, 2)}`)
     return tool.run(a.arguments && typeof a.arguments === 'object' ? a.arguments : {}, ctx)

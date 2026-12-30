@@ -236,6 +236,13 @@ function endedAt(home, runId, rec, mtime) {
 }
 
 // The evidence for a run that ended, computed once and then read back.
+// A run in a folder inside this one (or around it) writes where this run is looked at too.
+function within(dir, root) {
+  if (typeof dir !== 'string' || typeof root !== 'string') return false
+  const r = path.relative(root, dir)
+  return r === '' || (r !== '..' && !r.startsWith('..' + path.sep) && !path.isAbsolute(r))
+}
+
 export function collect(home, runId) {
   const file = fileOf(home, runId)
   let rec
@@ -316,7 +323,7 @@ export function collect(home, runId) {
       let o, mtime
       try { mtime = fs.statSync(path.join(home, 'evidence', n)).mtimeMs; o = JSON.parse(fs.readFileSync(path.join(home, 'evidence', n), 'utf8')) } catch { continue }
       // A run of the same session (one steered into this one) is the same work.
-      if (o.cwd !== rec.cwd || (rec.session_id && o.session_id === rec.session_id)) continue
+      if (!(within(o.cwd, rec.cwd) || within(rec.cwd, o.cwd)) || (rec.session_id && o.session_id === rec.session_id)) continue
       if (o.at <= now && endedAt(home, other, o, mtime) >= rec.at) overlapping.push(other)
     }
   } catch { /* no others */ }

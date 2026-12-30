@@ -336,3 +336,18 @@ test('a file whose content is not on disk (cloud placeholder) is compared by siz
   assert.deepEqual(ev.changes.modified, [], 'left as it was: not counted')
   fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(cwd, { recursive: true, force: true })
 })
+
+test('a run at work in a folder inside this one is named too: its files show up here', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-ev-home-'))
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'dshb-ev-cwd-'))
+  const inner = path.join(cwd, 'sub'), beside = `${cwd}-2`
+  fs.mkdirSync(inner); fs.mkdirSync(beside)
+  try {
+    evidence.prepare(home, { run_id: 'hrun-out', cwd })
+    evidence.prepare(home, { run_id: 'hrun-in', cwd: inner })
+    evidence.prepare(home, { run_id: 'hrun-beside', cwd: beside }) // the same start of the name, another folder
+    assert.deepEqual(evidence.collect(home, 'hrun-out').same_folder_runs, ['hrun-in'])
+    assert.deepEqual(evidence.collect(home, 'hrun-in').same_folder_runs, ['hrun-out'])
+    assert.equal(evidence.collect(home, 'hrun-beside').same_folder_runs, undefined)
+  } finally { for (const d of [home, cwd, beside]) fs.rmSync(d, { recursive: true, force: true }) }
+})

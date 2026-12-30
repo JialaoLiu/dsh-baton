@@ -12,6 +12,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { liveTrace, receipt, trace } from './trace.js'
 import { socketEndpoint, batonHome, setting, socketPath as socketPathSetting } from './socket.js'
 
 export const name = 'dsh-baton-host'
@@ -224,6 +225,7 @@ export function apply(ctx) {
   }
 
   const controller = ctx.sessionController
+  const observeTrace = liveTrace(controller, persist)
   const registry = ctx.workspaceRegistry
   // Harness's settings service, when this Harness has one: read for its busy-send setting.
   let settings = null
@@ -267,6 +269,7 @@ export function apply(ctx) {
   const publicRun = (run, tail = 20) => ({
     run_id: run.id, session_id: run.sessionId, state: run.state, ...(isStarting(run) ? { starting: true } : {}), started_at: run.startedAt, ended_at: run.endedAt,
     message_preview: run.preview, final_text: run.finalText, turn_end: run.turnEnd, error: run.error,
+    ...(!isActive(run) ? { receipt: receipt(run) } : {}),
     ...(run.sender ? { sender: run.sender } : {}),
     ...(run.model ? { model: run.model } : {}),
     ...(run.waitingOn ? { waiting_on: run.waitingOn } : {}),
@@ -502,6 +505,9 @@ export function apply(ctx) {
       }
     }
     const active = activeRunsFor(session.id)
+    for (const run of active) {
+      try { observeTrace(run, event, turns.get(session.id)?.turn) } catch { run.trace = null }
+    }
     if (event.type === 'turn/end') {
       const turn = data.turn ?? turns.get(session.id)?.turn
       turns.delete(session.id)
@@ -2092,6 +2098,7 @@ export function apply(ctx) {
     // typed in Harness: said back, so the client knows it can still change it.
     const queuedBehind = !isNew && mode === 'followup' && (ahead.length > 0 || (await sessionActivity(sessionId).catch(() => [])).length > 0)
     const run = {
+      trace: { shared: queuedBehind || ahead.length > 0 || turns.has(sessionId) },
       id: `hrun-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
       sessionId, requestId: requestIdFor(sender), ...(sender ? { sender } : {}), mode, state: 'queued', sawPrompt: false,
       startedAt: new Date().toISOString(), endedAt: null, preview: message.slice(0, 200),
@@ -2344,9 +2351,25 @@ export function apply(ctx) {
     cancel,
     activity,
     archive_session: archiveSession,
+    trace: async (request) => {
+      const { run_id, session_id } = request
+      if ([run_id, session_id].filter(v => v !== undefined).length !== 1 || typeof (run_id ?? session_id) !== 'string' || !(run_id ?? session_id).trim()) {
+        throw new Error('Use exactly one run_id or session_id.')
+      }
+      const run = run_id ? getRun(run_id) : null
+      let ev
+      if (run && RUN_FILE.test(run.id + '.json')) {
+        try {
+          const file = path.join(batonHome(), 'evidence', run.id + '.json')
+          const rec = JSON.parse(await fs.promises.readFile(file, 'utf8'))
+          if (rec.session_id === run.sessionId) ev = rec.result
+        } catch { /* No saved evidence. Never run checks on a read. */ }
+      }
+      return trace(await sessionLog(run?.sessionId ?? session_id), run, request, ev)
+    },
     rename_session: renameSession,
     rename_workspace: renameWorkspace,
-    list_runs: ({ limit = 10, session_id } = {}) => [...runs.values()].reverse().filter((r) => !session_id || r.sessionId === session_id).slice(0, limit).map((r) => publicRun(r, 0)),
+    list_runs: ({ limit = 10, session_id } = {}) => [...runs.values()].reverse().filter((r) => !session_id || r.sessionId === session_id).slice(0, limit).map((r) => ({ ...publicRun(r, 0), receipt: undefined })),
     update_queued: updateQueued,
     answer: answerQuestion,
     card: actOnCard,

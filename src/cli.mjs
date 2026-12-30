@@ -4,6 +4,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { receipt, receiptLine } from '../host/lib/trace.js'
 import * as core from './core.mjs'
 import { setup } from './setup.mjs'
 import { cliCommand } from './register.mjs'
@@ -27,6 +28,7 @@ async function waitOnRunFile(runId, total_s) {
   const ended = !['queued', 'running'].includes(rec.state)
   return {
     run_id: runId, state: rec.state, session_id: rec.sessionId, timed_out: !ended,
+    ...(ended && rec.state !== 'waiting' && receipt(rec) ? { receipt: receiptLine(receipt(rec)) } : {}),
     ...(rec.finalText ? { final_text: rec.finalText } : {}),
     ...(rec.error ? { error: rec.error } : {}),
     ...(rec.card ? { card: rec.card } : {}),
@@ -60,6 +62,8 @@ const USAGE = `Usage: dsh-baton <command> [args]
                                                           session with a Harness goal, until the goal stops
   follow <session_id> [--until goal|turn] [--every 10m] [--cursor <c>] [--timeout <seconds>]
                                                           follow a session's Harness goal without sending; print the next report
+  trace <run_id> [view] [--id E12] [--part args|result|error] [--cursor c] [--limit n] [--bytes n]
+  trace --session <session_id> [view] [--turn n]           summary, steps, errors, sources, files, item
   archive <session_id> [session_id ...]                   archive idle sessions by id
   rename <session_id> <title>                             rename a session
   rename-workspace <workspace_id|dir> <title>             rename a workspace (sidebar title)
@@ -114,7 +118,7 @@ const HOMES = { dot: { dir: 'ChatGPT_Dot', title: 'ChatGPT Dot' } }
 // ask's output: the client that runs it has this command line, not the dsh_* tools, so its
 // hint says what to run next here (with the same --from, so the next message is labelled too).
 function cliHints(v, sender) {
-  const { hint: _mcpHint, ...out } = v
+  const { hint: mcpHint, ...out } = v
   const sid = out.session_id
   const onGoal = !!out.until // a follow through the session's Harness goal (wait went on after the run)
   const next = out.follow_command ?? self(`wait ${out.run_id}`)
@@ -135,7 +139,7 @@ function cliHints(v, sender) {
   else hint = `The run ended without a reply (state ${out.state}${out.error ? `: ${out.error}` : ''}). Tell the user; do not send it again unless they ask.`
   // The commands start with a quoted path: PowerShell runs that only after & (Dot, Windows 2026-12-05).
   if (process.platform === 'win32' && flags.shell !== 'powershell' && hint.includes('"')) hint += ' In PowerShell, put "& " before the command.'
-  return { ...out, hint }
+  return { ...out, hint: hint + core.receiptPart(mcpHint) }
 }
 
 // Wait for a run and print it (wait, and ask after its send). With ask, the hints name this
@@ -294,6 +298,13 @@ async function main() {
       if (bySession ? !rest[0] : !rest[0] || /^[[{]/.test(rest[0])) throw new Error(`Usage: dsh-baton answer <run_id> '<answers JSON>', or dsh-baton answer --session <session_id> '<answers JSON>'`)
       const given = JSON.parse(rest.slice(bySession ? 0 : 1).join(' '))
       return print(await core.api.answer({ ...(Array.isArray(given) ? { answers: given } : given), ...(bySession ? { session_id: bySession } : { run_id: rest[0] }) }))
+    }
+    case 'trace': {
+      const target = flags.session ? { session_id: flags.session } : { run_id: rest.shift() }
+      if (rest.length > 1) throw new Error('Use trace <run_id> [view] or trace --session <id> [view]')
+      const options = { ...target, view: rest[0], id: flags.id, part: flags.part, cursor: flags.cursor }
+      for (const k of ['limit', 'bytes', 'turn']) if (flags[k] !== undefined) options[k] = Number(flags[k])
+      return print(await core.api.trace(options))
     }
     case 'archive': {
       if (!argv.length || argv.some((id) => id.startsWith('-'))) throw new Error('Usage: dsh-baton archive <session_id> [session_id ...]')

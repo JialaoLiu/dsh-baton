@@ -274,6 +274,22 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 
 批量时把 `arguments` 换成 `{"session_ids":["session-xxxx","session-yyyy"]}`。只处理明确列出的 ID，按首次出现顺序去重。子对话需单独列出。Harness 归档时会取消该对话的置顶。单条检查 `archived`，批量逐项检查 `results`。已归档会返回 `already_archived: true`，忙碌等拒绝原因见 `error`。和在 Harness 窗口里归档一样，Harness 会清理该对话自己建的工作树，除非打开了“归档时不删除工作树”。需要宿主插件正在运行，不会启动 Harness 或取消任务。批量归档中途取消时，会在下一个对话前停下。连接中断后可用 `dsh_session_activity` 核对状态。
 
+### 不打开 Harness，核对一次任务
+
+任务结束时，聊天里的回复末尾会带一行由 dsh-baton 自己统计的数字，例如：*10 步 · 1 步没成功 · 改了 2 个文件 · 检查 2/2 · DSH token：新输入 20k，输出 7.6k，缓存 428k*。想细看就直接问（“哪步没成功？”“它打开过哪些网页？”），主 Agent 只去查你问的那一点。下面的 `summary` 里是同样的数字：`steps` 是用了多少次工具（PTC 模式下算 `run_code` 里面的工具，不算 `run_code` 本身）。`unsuccessful` 统计工具报错或 bash 结果末尾退出码非零的步骤，外层和没成功的内层不重复计数。没成功的步骤若在同轮用相同工具和参数再次调用成功，`later_ok` 给出对应编号。grep 没找到也可能计入，需看具体结果。`files` 和 `checks` 来自 Baton 的文件快照和检查，快照截断或有同时改动时可能不准。
+
+`tokens` 取消息到达到该轮结束的 Harness 会话用量差，分新输入、输出、缓存（读和写）。独立子会话不计入。排队、插话等情况可能包含别的工作，标为 `shared`，不要跨单相加。缺数据时为 null。目标跑了多轮时，只算首轮（`first_round_only`）。
+
+所有客户端都通过 `dsh_call` 按需查询，不增加常驻工具。
+
+```json
+{"name":"dsh_trace","arguments":{"run_id":"hrun-xxxx","view":"errors"}}
+```
+
+`view` 可选概览 summary、没成功的步骤 errors、全部步骤 steps、来源 sources、文件 files、详情 item。查详情时带上列表里的 `id`，例如 `E27`。工具的 `part` 可选 result（默认）、args、error。S、F、C 分别指来源、文件引用和已保存的检查。也可用 session_id 和可选的数字 turn 代替 run_id。按任务查只看消息真正进入会话到该轮结束的记录，找不到起点就说明，不拿最近一轮代替。
+
+继续读取时保留原参数，把 `next_cursor` 作为 `cursor` 传回。列表默认 5 条（limit 1–20），详情默认 1024 字节（bytes 64–8192）。truncated 表示还有下一页，omitted 表示预览省略，truncated_at_source 表示上游已截断。没有记录会标明不可用。搜索命中、回答提到和实际取回分开显示。文件只给引用，不按路径读盘或发送图片。分页前遮挡明显凭证，路径和其他敏感文字仍可能保留，请只取需要的内容。需要兼容宿主正在运行，不轮询日志，不重新执行检查。
+
 </details>
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh/divider-dark.svg"><img src="./assets/readme/zh/divider.svg" width="100%" alt=""></picture></p>
@@ -299,6 +315,9 @@ dsh-baton follow session-xxxx --until turn --every 10m   # 跟进会话的 Harne
 dsh-baton activity session-xxxx       # 正在跑的回合、子智能体、后台任务
 dsh-baton cancel --session session-xxxx
 dsh-baton archive session-xxxx session-yyyy
+dsh-baton trace hrun-xxxx steps
+dsh-baton trace hrun-xxxx item --id E27   # 从步骤或错误列表复制编号
+dsh-baton trace --session session-xxxx sources --turn 2
 dsh-baton rename session-xxxx 新标题
 dsh-baton rename-workspace ~/code/new-app 新名字
 ```
