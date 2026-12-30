@@ -39,6 +39,8 @@ async function fakeHost(state) {
     }
     if (req.method === 'archive_session') {
       if (!state.archived) return c.end(JSON.stringify({ id: req.id, error: 'Unknown method: archive_session' }) + '\n')
+      state.archiveCalls = [...(state.archiveCalls ?? []), p]
+      if (state.dropAt && p.session_id === state.dropAt) return c.destroy()
       const archive = (session_id) => {
         if (state.busy?.[session_id]) return { session_id, archived: false, error: 'busy' }
         state.archived.push(session_id)
@@ -103,6 +105,23 @@ test('archive via dsh_call prevents reuse; a direct batch reports partial succes
     assert.equal(next.session_id, 's2')
     assert.deepEqual(batch.results, [{ session_id: 's2', archived: true }, { session_id: 'other', archived: false, error: 'busy' }])
     assert.equal(host.sends.length, 2)
+  } finally { host.close() }
+})
+
+test('a batch goes to the host one session at a time and stops when the host goes away', async () => {
+  const state = { archived: [], dropAt: 'b' }
+  const host = await fakeHost(state)
+  try {
+    const [{ results }, bad] = await session(host, {}, [
+      { name: 'dsh_archive_session', args: { session_ids: ['a', 'b', 'a', 'c'] } },
+      { name: 'dsh_archive_session', args: { session_ids: ['c', ' d'] } },
+    ])
+    assert.deepEqual(results.map((r) => [r.session_id, r.archived]), [['a', true], ['b', false], ['c', false]])
+    assert.match(results[1].error, /may still be archived/)
+    assert.match(results[2].error, /^Not tried/)
+    // A list with a bad id goes whole to the host, which refuses it.
+    assert.deepEqual(state.archiveCalls, [{ session_id: 'a' }, { session_id: 'b' }, { session_ids: ['c', ' d'] }])
+    assert.ok(bad)
   } finally { host.close() }
 })
 

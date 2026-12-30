@@ -612,16 +612,59 @@ test('archive_session and send cannot leave a prompt on an archived session', as
   assert.equal(refused.archived, false)
   const sending = h.call('send', { session_id: 'idle', message: 'before' })
   await preparing.promise
+  // A send under way holds the session, so what it already set (model, Agent Teams) is not left on an archived one.
+  assert.match((await h.call('archive_session', { session_id: 'idle' })).error, /busy/)
+  resume.resolve([])
+  const sent = await sending
+  h.inbox('idle')['next-turn'] = []
+  await h.call('cancel', { run_id: sent.run_id })
   const pending = h.call('archive_session', { session_id: 'idle' })
   await entered.promise
   try {
     await assert.rejects(h.call('send', { session_id: 'idle', message: 'during' }), /being archived/)
   } finally { release.resolve() }
   assert.equal((await pending).archived, true)
-  resume.resolve([])
-  await assert.rejects(sending, /is archived/)
   assert.deepEqual(archived, ['idle'])
-  assert.equal(h.calls.prompt.length, 1)
+  assert.equal(h.calls.prompt.length, 2)
+})
+
+test('archive_session waits for a prompt Harness is still taking in, though its run was cancelled', async (t) => {
+  const admitWait = process.env.DSH_BATON_ADMIT_WAIT_MS
+  process.env.DSH_BATON_ADMIT_WAIT_MS = '50'
+  const gate = Promise.withResolvers()
+  const archived = []
+  const h = startHost({ queue: true, archived, promptGate: gate.promise })
+  t.after(() => { h.close(); if (admitWait === undefined) delete process.env.DSH_BATON_ADMIT_WAIT_MS; else process.env.DSH_BATON_ADMIT_WAIT_MS = admitWait }); await h.ready
+  h.ctx.workspaceRegistry.archiveSession = async (id) => archived.push(id)
+  const run = await h.call('send', { session_id: 's', message: 'slow' })
+  assert.equal(run.admission_pending, true)
+  await h.call('cancel', { run_id: run.run_id })
+  assert.match((await h.call('archive_session', { session_id: 's' })).error, /busy/)
+  gate.resolve()
+  await sleep(50)
+  assert.match((await h.call('archive_session', { session_id: 's' })).error, /queued messages/)
+  h.inbox('s')['next-turn'] = []
+  assert.equal((await h.call('archive_session', { session_id: 's' })).archived, true)
+})
+
+test('archive_session takes the archive back when a message arrives during it, and refuses a queue or goal it cannot read', async (t) => {
+  const archived = []
+  const h = startHost({ queue: true, archived }); t.after(h.close); await h.ready
+  const { workspaceRegistry: registry, sessionController: controller } = h.ctx
+  const undone = []
+  registry.archiveSession = async (id) => { archived.push(id); if (id === 'typed') h.inbox(id)['next-turn'].push({}) }
+  registry.unarchiveSession = async (id) => { undone.push(id); archived.splice(archived.indexOf(id), 1) }
+  const { projections } = controller
+  controller.projections = async (r) => {
+    const p = await projections(r)
+    if (r.sessionId === 'odd') p.values.admitting = [{}]
+    if (r.sessionId === 'broken') p.values.goal = { current: null, failure: 'replay failed' }
+    return p
+  }
+  const { results } = await h.call('archive_session', { session_ids: ['typed', 'plain', 'odd', 'broken'] })
+  assert.deepEqual(results.map((r) => r.archived), [false, true, false, false])
+  assert.match(results[0].error, /message arrived/)
+  assert.deepEqual([archived, undone], [['plain'], ['typed']])
 })
 
 test('send refuses an archived session, and cancel settles a run that never started', async (t) => {
