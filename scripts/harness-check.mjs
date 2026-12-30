@@ -28,7 +28,7 @@ const EVENTS = ['session/event', 'agent/status', 'agent/error', 'agent/inbox/cla
   'approval/request', 'approval/asked', 'approval/decided', 'user-questions/request', 'workspace/session-activity', 'goal/activation-changed', 'goal/change',
   'turn/start', 'turn/end', 'user/message', 'assistant/message', 'tool/result', 'session/title']
 // Registry members its catalogue leaves out.
-const MEMBERS = ['stopSessionActivity', 'archivedSessionIds']
+const MEMBERS = ['stopSessionActivity', 'archivedSessionIds', 'archiveSession']
 const SLOTS = ['conversation.chat.node', 'conversation.chat.user.before', 'plugins.bundle.activation', 'plugins.bundle.config']
 
 // Harness ships a catalogue of its services (key, then each method's signature).

@@ -272,7 +272,7 @@ To archive one session in the background from Codex, pass this to `dsh_call`.
 {"name":"dsh_archive_session","arguments":{"session_id":"session-xxxx"}}
 ```
 
-For a batch, replace `arguments` with `{"session_ids":["session-xxxx","session-yyyy"]}`. Only the listed IDs are considered, once each in order. Include child IDs explicitly. Harness unpins archived sessions. Check `archived` on a single result or each entry in `results`. Already archived sessions return `already_archived: true`. A refusal includes an `error`. This requires a running host and never launches Harness or cancels work. After a disconnect, check `dsh_session_activity`.
+For a batch, replace `arguments` with `{"session_ids":["session-xxxx","session-yyyy"]}`. Only the listed IDs are considered, once each in order. Include child IDs explicitly. Harness unpins archived sessions. Check `archived` on a single result or each entry in `results`. Already archived sessions return `already_archived: true`. A refusal includes an `error`. As with archiving in the Harness window, Harness then cleans up a worktree the session made, unless its setting to keep worktrees is on. This requires a running host and never launches Harness or cancels work. A cancelled batch stops at the next session. After a disconnect, check `dsh_session_activity`.
 
 </details>
 

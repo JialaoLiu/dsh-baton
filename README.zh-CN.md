@@ -272,7 +272,7 @@ Codex 占 ChatGPT Plus 5 小时额度的比例，以及主 Agent 自己的花费
 {"name":"dsh_archive_session","arguments":{"session_id":"session-xxxx"}}
 ```
 
-批量时把 `arguments` 换成 `{"session_ids":["session-xxxx","session-yyyy"]}`。只处理明确列出的 ID，按首次出现顺序去重。子对话需单独列出。Harness 归档时会取消该对话的置顶。单条检查 `archived`，批量逐项检查 `results`。已归档会返回 `already_archived: true`，忙碌等拒绝原因见 `error`。需要宿主插件正在运行，不会启动 Harness 或取消任务。连接中断后可用 `dsh_session_activity` 核对状态。
+批量时把 `arguments` 换成 `{"session_ids":["session-xxxx","session-yyyy"]}`。只处理明确列出的 ID，按首次出现顺序去重。子对话需单独列出。Harness 归档时会取消该对话的置顶。单条检查 `archived`，批量逐项检查 `results`。已归档会返回 `already_archived: true`，忙碌等拒绝原因见 `error`。和在 Harness 窗口里归档一样，Harness 会清理该对话自己建的工作树，除非打开了“归档时不删除工作树”。需要宿主插件正在运行，不会启动 Harness 或取消任务。批量归档中途取消时，会在下一个对话前停下。连接中断后可用 `dsh_session_activity` 核对状态。
 
 </details>
 

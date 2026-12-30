@@ -1070,6 +1070,17 @@ export function apply(ctx) {
   // archivedSessionIds may be any iterable, so read it through a Set.
   const isArchived = (sessionId) => new Set(registry.archivedSessionIds ?? []).has(sessionId)
   const archiving = new Set()
+  // Sends under way per session, from the first look at the session until Harness has answered
+  // the prompt. A run can be cancelled before that: its prompt still arrives.
+  const sending = new Map()
+  function holdSession(id) {
+    sending.set(id, (sending.get(id) ?? 0) + 1)
+    return () => {
+      const left = sending.get(id) - 1
+      if (left) sending.set(id, left)
+      else sending.delete(id)
+    }
+  }
 
   async function listSessions({ cwd, query, limit = 20, include_subagents = false } = {}) {
     const { items } = await controller.list({}, signal())
@@ -1943,7 +1954,15 @@ export function apply(ctx) {
     }
   }
 
-  async function send({ message, session_id, cwd, workspace_id, conversation_folder, mode: asked, sender, model, reasoning_effort, team }) {
+  async function send(args) {
+    const hold = { release: null, admitted: null }
+    try { return await sendHeld(args, hold) } finally {
+      if (hold.admitted) hold.admitted.then(hold.release, hold.release)
+      else hold.release?.()
+    }
+  }
+
+  async function sendHeld({ message, session_id, cwd, workspace_id, conversation_folder, mode: asked, sender, model, reasoning_effort, team }, hold) {
     if (!message || !message.trim()) throw new Error('message is required')
     if (asked != null && asked !== 'followup' && asked !== 'steer') throw new Error('mode must be followup or steer')
     if (team != null && typeof team !== 'boolean') throw new Error('team must be true or false')
@@ -1962,7 +1981,10 @@ export function apply(ctx) {
       if (archiving.has(sessionId)) throw new Error(`Session ${sessionId} is being archived. Nothing was sent.`)
       if (isArchived(sessionId)) throw new Error(`Session ${sessionId} is archived. Unarchive it in Harness, or start a new session with cwd or workspace_id.`)
     }
-    if (sessionId) checkArchive()
+    if (sessionId) {
+      checkArchive()
+      hold.release = holdSession(sessionId)
+    }
     if (!sessionId && !cwd && !workspace_id) throw new Error('A new session needs cwd or workspace_id. Pass session_id to continue an existing one.')
     const goalCmd = goalCommand(message)
     if (goalCmd?.kind === 'control') throw new Error(`Nothing was sent: dsh_send takes "/goal <objective>" or "/goal edit <objective>"; /goal ${goalCmd.word === 'show' ? '' : goalCmd.word} works only in the Harness window. dsh_status with session_id shows a session's goal.`)
@@ -2025,6 +2047,7 @@ export function apply(ctx) {
         }
       }
       sessionId = (await controller.create({ workspaceId: workspace.id })).sessionId
+      hold.release = holdSession(sessionId)
     }
     // A model that cannot be set fails the send before the prompt goes in.
     const notSet = (error) => new Error(`${isNew ? `Session ${sessionId} was created, but no message was sent: ` : 'No message was sent: '}the model could not be set (${error?.message ?? error})`)
@@ -2075,8 +2098,7 @@ export function apply(ctx) {
       events: [], finalText: null, turnEnd: null, error: null,
       ...(chosen.model ? { model: chosen.model } : {}),
     }
-    // An archive could have started while we were preparing the send. After remember()
-    // the run itself keeps archive_session out, even before prompt() resolves.
+    // archive_session leaves a session with a send under way alone; the Harness window does not.
     checkArchive()
     remember(run)
     // Harness answers the prompt once it has taken the message in; on a cold start (the first
@@ -2094,6 +2116,7 @@ export function apply(ctx) {
         settle(run, 'failed', { error: String(error?.message ?? error) })
         return true
       })
+    hold.admitted = admitted
     let timer
     const answered = await Promise.race([admitted, new Promise((r) => { timer = setTimeout(() => r(false), admitWaitMs()) })])
     clearTimeout(timer)
@@ -2221,6 +2244,21 @@ export function apply(ctx) {
     }
   }
 
+  // What a quiet session still has to do, from its projections: null when nothing.
+  function unfinished(p) {
+    const inbox = p?.values?.inbox
+    // Only some Harness versions report the messages they are still taking in.
+    const admitting = p?.values?.admitting === undefined ? [] : p.values.admitting?.admitting
+    if (p?.kind !== 'sequenced' || !Array.isArray(inbox?.['next-turn']) || !Array.isArray(inbox?.['next-step']) || !Array.isArray(admitting)) {
+      return 'Cannot verify the session queue.'
+    }
+    if (inbox['next-turn'].length || inbox['next-step'].length || admitting.length) return 'Session has queued messages.'
+    if (p.values.goal?.failure) return 'Cannot verify the session goal.'
+    const current = currentGoal(p.values.goal)
+    if (current != null && current.goal?.phase !== 'complete') return 'Session has an unfinished goal.'
+    return null
+  }
+
   async function archiveOne(session_id) {
     try {
       if (isArchived(session_id)) return { session_id, archived: true, already_archived: true }
@@ -2231,22 +2269,24 @@ export function apply(ctx) {
       // both from the same snapshot, without opening a session or waking its agent.
       const p = await controller.projections?.({ sessionId: session_id }, signal())
       if (p === null) throw new Error('Session not found.')
-      const inbox = p?.values?.inbox
-      const admitting = p?.values?.admitting?.admitting ?? []
-      if (p?.kind !== 'sequenced' || !Array.isArray(inbox?.['next-turn']) || !Array.isArray(inbox?.['next-step']) || !Array.isArray(admitting)) {
-        throw new Error('Cannot verify the session queue.')
-      }
-      if (inbox['next-turn'].length || inbox['next-step'].length || admitting.length) throw new Error('Session has queued messages.')
-      const current = currentGoal(p.values.goal)
-      if (current != null && current.goal?.phase !== 'complete') throw new Error('Session has an unfinished goal.')
+      const left = unfinished(p)
+      if (left) throw new Error(left)
       if (questions.has(session_id) || waitingSessions.has(session_id) || openApprovals.has(session_id)) {
         throw new Error('Session is waiting for input or approval.')
       }
-      if (activeRunsFor(session_id).length || turns.has(session_id) || archiving.has(session_id)) throw new Error('Session is busy.')
+      if (activeRunsFor(session_id).length || turns.has(session_id) || sending.has(session_id) || archiving.has(session_id)) throw new Error('Session is busy.')
       archiving.add(session_id)
       try {
         // Harness rechecks activity at the write. Never ask it to stop anything.
         await registry.archiveSession(session_id)
+        // It does not recheck the queue: a message typed in the Harness window since the read
+        // above would wait there, out of sight. Take the archive back then.
+        const after = await controller.projections({ sessionId: session_id }, signal()).catch(() => null)
+        const box = after?.values?.inbox
+        if ((box?.['next-turn']?.length || box?.['next-step']?.length) && typeof registry.unarchiveSession === 'function') {
+          await registry.unarchiveSession(session_id)
+          throw new Error('A message arrived while the session was being archived, so it was not archived.')
+        }
       } finally {
         archiving.delete(session_id)
       }

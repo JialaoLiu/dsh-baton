@@ -730,7 +730,23 @@ export const api = {
   },
   async archive_session(a, { signal } = {}) {
     if (!(await useHost({ launch: false, signal }))) throw new Error('Archiving needs the dsh-baton-host plugin running inside DeepSeek Harness.')
-    return hostCall('archive_session', a, { signal, timeoutMs: 40000 }).catch(tooOld('archive_session', 'archive sessions'))
+    const call = (args) => hostCall('archive_session', args, { signal, timeoutMs: 40000 }).catch(tooOld('archive_session', 'archive sessions'))
+    const ids = a?.session_ids
+    // Anything but a plain list of ids goes to the plugin as it is, which refuses it before archiving any.
+    if (!Array.isArray(ids) || !ids.length || Object.keys(a).length > 1 || ids.some((id) => typeof id !== 'string' || !id || id.trim() !== id)) return call(a)
+    // One call per session: each has its own time limit, and a cancelled batch stops at the next one.
+    const results = []
+    let failed = null
+    for (const session_id of new Set(ids)) {
+      signal?.throwIfAborted()
+      if (failed) { results.push({ session_id, archived: false, error: `Not tried: ${failed}` }); continue }
+      try { results.push(await call({ session_id })) } catch (error) {
+        if (!results.length) throw error
+        failed = error.message
+        results.push({ session_id, archived: false, error: `${failed}. It may still be archived: check dsh_session_activity.` })
+      }
+    }
+    return { results }
   },
   async rename_session(a, { signal } = {}) {
     if (!(await useHost({ signal }))) throw new Error('Renaming needs the dsh-baton-host plugin running inside DeepSeek Harness.')
