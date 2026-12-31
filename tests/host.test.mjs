@@ -196,7 +196,7 @@ test('switched on, the plugin registers the MCP server and serves the outcome to
   const status = async () => {
     let body = ''
     const res = { writeHead: () => {}, end: (b) => { body = b } }
-    route.handler({ method: 'GET' }, res)
+    await route.handler({ method: 'GET' }, res)
     return JSON.parse(body)
   }
   let s = await status()
@@ -208,6 +208,25 @@ test('switched on, the plugin registers the MCP server and serves the outcome to
   const entry = JSON.parse(fs.readFileSync(path.join(dir, '.claude.json'), 'utf8')).mcpServers['dsh-baton']
   assert.equal(entry.args[0], path.resolve(import.meta.dirname, '..', 'src', 'server.mjs'))
   assert.match(fs.readFileSync(path.join(dir, '.codex', 'config.toml'), 'utf8'), /\[mcp_servers\.dsh-baton\]/)
+
+  // "Try again" on the Plugins page: registers once more, and only from the Harness window.
+  const post = async (headers) => {
+    const out = {}
+    await route.handler({ method: 'POST', headers: { host: '127.0.0.1:8080', 'content-type': 'application/json', ...headers }, socket: { remoteAddress: '127.0.0.1' } }, { writeHead: (code) => { out.code = code }, end: (b) => { out.body = JSON.parse(b) } })
+    return out
+  }
+  const claudeFile = path.join(dir, '.claude.json')
+  const right = fs.readFileSync(claudeFile, 'utf8')
+  fs.writeFileSync(claudeFile, '{ broken')
+  assert.equal((await post({})).code, 403)
+  assert.equal((await post({ 'x-dsh-baton': 'register', origin: 'https://example.com' })).code, 403)
+  const bad = await post({ 'x-dsh-baton': 'register' })
+  assert.equal(bad.body.registration.ok, false)
+  assert.deepEqual(bad.body.registration.clients[0], { id: 'claude', label: 'Claude Code', state: 'failed', error: 'bad-json', file: claudeFile })
+  fs.writeFileSync(claudeFile, right.replace('server.mjs', 'gone.mjs'))
+  const good = await post({ 'x-dsh-baton': 'register' })
+  assert.equal(good.code, 200)
+  assert.deepEqual([good.body.registration.ok, good.body.registration.clients[0].state], [true, 'registered'])
 })
 
 test('list_sessions reads titles from projections and hides sub-agent sessions', async (t) => {

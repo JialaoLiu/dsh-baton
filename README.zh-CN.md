@@ -383,11 +383,23 @@ Dot 跑在 OpenAI 云端，不会加载你电脑上的 MCP 服务器。但它连
 
 **更新不用重启**。新版本装进 `~/.dsh-baton/app` 后（插件更新、`setup`，或手动复制并重写了 `package.json`），或者同一版本但文件有改动、`package.json` 也重新写过时，Claude Code、Codex 和 Antigravity 里已经开着的对话，下一次调用 `dsh_*` 工具时就会用上：服务器每次调用前检查这个文件夹，启动新版本，并在这次调用的结果里提示一次已经更新。正在进行的 `dsh_wait` 会先在旧版本里跑完。新版本启动失败时，旧版本继续工作，结果里会说明原因。新版本新增的工具，Claude Code 里马上就能用（服务器会通知客户端工具列表变了）；Codex 一直用对话开始时的工具列表，新工具要到下一个新对话才会显示；不过旧对话里也能通过 `dsh_call` 马上用上新功能（更新提示里会写明），已有的工具也会立刻用上新代码。
 
-**`npx -y dsh-baton-mcp setup`** 在终端里做同样的注册：用于插件没能注册的情况，或者从 MCP 目录过来的用户。插件已经注册过时它什么都不改；插件没装的话，它会提示去添加。
+**没能注册时**，插件页（插件 → dsh-baton-host）会写明原因，并有一个 **再试一次** 按钮；退出 Harness 再打开也会重试。两种都不用 Node.js，也不用开终端。
+
+**`npx -y dsh-baton-mcp setup`** 在终端里做同样的注册，给从 MCP 目录过来的用户用。这条命令需要电脑上有 Node.js（`npx` 是它自带的）。插件已经注册过时它什么都不改；插件没装的话，它会提示去添加。
 
 **更新**。Harness 0.2.1-rc.5 及以上：插件 → dsh-baton-host → 版本一栏里的 **更新到 x.y.z**；如果还显示已是最新版本，先点 **重新检查**。更早的 0.2.1 没有这个按钮的话：**卸载**，再**添加插件** → `dsh-baton-host`。新版本发布后大约一天内，Harness 装的是上一个版本（pnpm 的 `minimumReleaseAge` 会暂缓刚发布的版本，安装弹窗里会说明）；想马上用新版，输入带版本号的名字：`dsh-baton-host@x.y.z`。预发布版必须写确切版本号添加，比如 `dsh-baton-host@0.6.0-next.0`：Harness 会把 `@next` 解析成一个坏掉的占位包。只输入 `dsh-baton-host` 装的是最新正式版。重新启用后，插件会把 MCP 服务器也更新到同一版本，新开的对话就会用上。万一两边版本对不上，第一次发现不一致的工具调用会提示，并写明哪一边旧、另一边的确切版本号。
 
-**卸载**。Harness → 插件 → dsh-baton-host → **卸载**，再运行 `npx -y dsh-baton-mcp setup --remove`。插件分不清"被卸载"和"Harness 退出"，所以 MCP 注册交给这条命令删，它也会删掉 `~/.dsh-baton/app`；运行记录留在 `~/.dsh-baton`，不需要的话自己删掉。
+**卸载**。Harness → 插件 → dsh-baton-host → **卸载**，再运行 `npx -y dsh-baton-mcp setup --remove`。插件分不清"被卸载"和"Harness 退出"，所以 MCP 注册交给这条命令删，它也会删掉 `~/.dsh-baton/app`；运行记录留在 `~/.dsh-baton`，不需要的话自己删掉。没装 Node.js 的话，用 Harness 自带的来运行同一条命令：
+
+```bash
+# macOS
+"/Applications/DeepSeek Harness.app/Contents/Resources/runtime/primary-runtime/dependencies/node/bin/node" ~/.dsh-baton/app/src/cli.mjs setup --remove
+```
+
+```powershell
+# Windows（PowerShell）；Harness 装在别处的话，改一下前面的路径
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe" "$HOME\.dsh-baton\app\src\cli.mjs" setup --remove
+```
 
 **从 dsh-bridge 升级**。在 Harness 里先卸载 `dsh-bridge-host`，再添加 `dsh-baton-host`；启用后它会替换掉旧的 `dsh-bridge` MCP 注册。`DSH_BRIDGE_*` 环境变量和已有的 `~/.dsh-bridge` 文件夹暂时继续可用。工具前缀变成 `mcp__dsh-baton__…`，权限白名单里写了旧前缀的要改一下。
 

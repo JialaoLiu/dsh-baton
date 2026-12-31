@@ -618,15 +618,77 @@ function nodeVersion(bin) {
 export const appDir = (home = batonHome()) => path.join(home, 'app')
 const APP_PARTS = ['src', 'host', 'patches', 'package.json', 'LICENSE']
 
-export function installApp(from, to = appDir()) {
-  fs.mkdirSync(to, { recursive: true })
-  for (const part of APP_PARTS) {
-    const src = path.join(from, part)
-    if (!fs.existsSync(src)) continue
-    // Replace each part whole, so files dropped in a newer version do not linger.
-    fs.rmSync(path.join(to, part), { recursive: true, force: true })
-    fs.cpSync(src, path.join(to, part), { recursive: true })
+// Windows refuses to move or replace a file while another process has it open (an antivirus
+// scan of what was just written, say): try again for up to 2 seconds in all.
+const HELD = new Set(['EPERM', 'EBUSY', 'EACCES', 'ENOTEMPTY'])
+function patience(tries = 20) {
+  return (act) => {
+    for (;;) {
+      try { return act() } catch (e) {
+        if (!HELD.has(e.code) || tries-- <= 0) throw e
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+      }
+    }
   }
+}
+
+// Not fs.cpSync: on Windows some Node.js 22 builds crash in it when the path has
+// non-ASCII letters, as a user folder can.
+function copyTree(from, to, patiently) {
+  if (!fs.statSync(from).isDirectory()) return patiently(() => fs.copyFileSync(from, to))
+  fs.mkdirSync(to, { recursive: true })
+  for (const name of fs.readdirSync(from)) copyTree(path.join(from, name), path.join(to, name), patiently)
+}
+
+// The files of a backup over the ones in place, and away with files it does not have.
+function putBack(from, to) {
+  if (!fs.statSync(from).isDirectory()) { try { fs.copyFileSync(from, to) } catch (e) { if (!HELD.has(e.code)) throw e } return }
+  const names = fs.readdirSync(from)
+  for (const name of names) putBack(path.join(from, name), path.join(to, name))
+  for (const name of fs.readdirSync(to)) if (!names.includes(name)) fs.rmSync(path.join(to, name), { recursive: true, force: true })
+}
+
+// All or nothing: the new files are complete beside the folder before any old one goes, and
+// when a part cannot be put in place, the ones already replaced go back. package.json goes
+// last: until it is in, the folder still counts as the old version.
+export function installApp(from, to = appDir()) {
+  const patiently = patience()
+  const next = `${to}.new-${process.pid}`
+  const old = `${to}.old-${process.pid}`
+  const clear = (...dirs) => { for (const dir of dirs) { try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* left behind */ } } }
+  const undo = []
+  let whole = true
+  clear(next, old)
+  try {
+    for (const dir of [to, next, old]) fs.mkdirSync(dir, { recursive: true })
+    const parts = APP_PARTS.filter((part) => fs.existsSync(path.join(from, part))).sort((a, b) => (a === 'package.json') - (b === 'package.json'))
+    for (const part of parts) copyTree(path.join(from, part), path.join(next, part), patiently)
+    for (const part of parts) {
+      const [fresh, at, aside] = [next, to, old].map((dir) => path.join(dir, part))
+      const back = () => {
+        if (fs.existsSync(aside) && fs.existsSync(at)) patience()(() => fs.renameSync(at, fresh))
+        if (fs.existsSync(aside)) patience()(() => fs.renameSync(aside, at))
+      }
+      undo.push(back)
+      try {
+        // Replaced whole, so files dropped in a newer version do not linger.
+        if (fs.existsSync(at)) patiently(() => fs.renameSync(at, aside))
+        patiently(() => fs.renameSync(fresh, at))
+      } catch (e) {
+        back()
+        undo.pop()
+        if (!HELD.has(e.code) || !fs.existsSync(at)) throw e
+        // A folder something keeps open cannot be moved, but its files can be written over.
+        // Going back, a file that is held was never changed: it is skipped.
+        copyTree(at, aside, patiently)
+        undo.push(() => putBack(aside, at))
+        copyTree(fresh, at, patience())
+      }
+    }
+  } catch (e) {
+    for (const back of undo.reverse()) { try { back() } catch { whole = false } }
+    throw e
+  } finally { clear(next, ...(whole ? [old] : [])) }
   // A running server reloads when package.json's version or time changes (server.mjs).
   // Copies can keep the source's time (Windows does; npm packs all files as 1985-10-26),
   // so a same-version copy would go unnoticed: date it now, after everything else is in.
@@ -688,7 +750,7 @@ export function bundledNode(exe, { platform = process.platform, version = nodeVe
 //     as soon as there is one.
 // Never throws: the result says what happened to each client.
 export function autoRegister({ root, home = os.homedir(), env = process.env, node = null, harnessDir = null, bundled = () => null, fallback = null, find = findNode, app = appDir(batonHome(env, home)) } = {}) {
-  const result = { ok: false, version: versionOf(root), clients: [], error: null, node: null, runtime: null, codexHook: null }
+  const result = { ok: false, version: versionOf(root), clients: [], error: null, updateError: null, node: null, runtime: null, codexHook: null }
   try {
     let serverRoot = root
     if (!fs.existsSync(path.join(root, '.git')) && path.resolve(root) !== path.resolve(app)) {
@@ -696,7 +758,13 @@ export function autoRegister({ root, home = os.homedir(), env = process.env, nod
       const older = !installed || compareVersions(installed, result.version) < 0
       // Same version, other files (a fix synced before its release): copied too.
       const changed = !older && compareVersions(installed, result.version) === 0 && appDigest(app) !== appDigest(root)
-      if (older || changed || !fs.existsSync(path.join(app, 'src', 'server.mjs'))) installApp(root, app)
+      if (older || changed || !fs.existsSync(path.join(app, 'src', 'server.mjs'))) {
+        try { installApp(root, app) } catch (e) {
+          // The version installed before still runs: register that one, and say what failed.
+          if (!installed || !fs.existsSync(path.join(app, 'src', 'server.mjs'))) throw e
+          result.updateError = e.message
+        }
+      }
       serverRoot = app
     }
     const script = path.join(serverRoot, 'src', 'server.mjs')

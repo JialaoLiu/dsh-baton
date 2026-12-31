@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { autoRegister, harnessRuntime, bundledNode, findNode, readClaudeEntry, readCodexEntry, editClaudeConfig, editCodexConfig, editAntigravityConfig, codexHookBlockFor, compareVersions, nodeVersionOk } from '../src/register.mjs'
+import { autoRegister, harnessRuntime, bundledNode, findNode, readClaudeEntry, readCodexEntry, editClaudeConfig, editCodexConfig, editAntigravityConfig, codexHookBlockFor, compareVersions, nodeVersionOk, appDigest } from '../src/register.mjs'
 
 const REPO = path.resolve(import.meta.dirname, '..')
 const VERSION = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8')).version
@@ -502,4 +502,65 @@ test('Codex config with Windows path keys and \\U escapes is still edited', () =
   assert.match(out, /command = 'node'/)
   // An escape TOML does not have is still refused.
   assert.throws(() => editCodexConfig('[p."C:\\q"]\n', { command: 'node', args: ['s.mjs'] }, '/h'))
+})
+
+test('an update that cannot be put in place leaves the installed server whole and says so', (t) => {
+  const s = sandbox(); t.after(s.done)
+  assert.equal(s.run().ok, true)
+  const pkg = path.join(s.pkg, 'package.json')
+  const appPkg = path.join(s.app, 'package.json')
+  const versionAt = (f) => JSON.parse(fs.readFileSync(f, 'utf8')).version
+  fs.writeFileSync(pkg, JSON.stringify({ ...JSON.parse(fs.readFileSync(pkg, 'utf8')), version: '99.0.0' }))
+  const held = () => { throw Object.assign(new Error('EPERM: held by another program'), { code: 'EPERM' }) }
+  // Nothing can be copied: the version before still runs and stays registered.
+  const copy = t.mock.method(fs, 'copyFileSync', held)
+  const r = s.run()
+  copy.mock.restore()
+  assert.equal(r.ok, true)
+  assert.match(r.updateError, /held by another program/)
+  assert.equal(versionAt(appPkg), VERSION)
+  assert.ok(fs.existsSync(path.join(s.app, 'src', 'server.mjs')))
+  // One file held half-way (its folder cannot be moved, it cannot be written): all of it goes back.
+  const [mv, cp] = [fs.renameSync, fs.copyFileSync]
+  for (const f of [path.join('src', 'server.mjs'), path.join('src', 'waiters.mjs'), path.join('host', 'lib', 'index.js'), 'package.json']) {
+    const file = path.join(s.app, f)
+    for (const part of ['src', 'host']) for (const name of fs.readdirSync(path.join(s.pkg, part), { recursive: true })) if (/\.m?js$/.test(name)) fs.appendFileSync(path.join(s.pkg, part, name), '// newer\n')
+    fs.writeFileSync(path.join(s.pkg, 'src', 'added.mjs'), '')
+    const before = appDigest(s.app)
+    const moves = t.mock.method(fs, 'renameSync', (from, to) => (file === from || file.startsWith(from + path.sep) || file === to ? held() : mv(from, to)))
+    const copies = t.mock.method(fs, 'copyFileSync', (from, to) => (to === file ? held() : cp(from, to)))
+    const part = s.run()
+    moves.mock.restore()
+    copies.mock.restore()
+    assert.match(part.updateError, /held by another program/, f)
+    assert.equal(appDigest(s.app), before, f)
+    assert.deepEqual(fs.readdirSync(path.dirname(s.app)).filter((n) => n.startsWith('app')), ['app'], f)
+  }
+  // A folder that cannot be moved has its files written over instead.
+  const rename = fs.renameSync
+  const move = t.mock.method(fs, 'renameSync', (from, to) => (from === path.join(s.app, 'src') ? held() : rename(from, to)))
+  fs.appendFileSync(path.join(s.pkg, 'src', 'server.mjs'), '// new\n')
+  const again = s.run()
+  move.mock.restore()
+  assert.equal(again.ok, true)
+  assert.equal(again.updateError, null)
+  assert.equal(versionAt(appPkg), '99.0.0')
+  assert.match(fs.readFileSync(path.join(s.app, 'src', 'server.mjs'), 'utf8'), /\/\/ new\n$/)
+  assert.deepEqual(fs.readdirSync(path.dirname(s.app)).filter((n) => n.startsWith('app')), ['app'])
+})
+
+test('a first install that fails says why, and works from a folder with non-ASCII letters', (t) => {
+  const s = sandbox(); t.after(s.done)
+  const copy = t.mock.method(fs, 'copyFileSync', () => { throw Object.assign(new Error('EPERM: held by another program'), { code: 'EPERM' }) })
+  const r = s.run()
+  copy.mock.restore()
+  assert.equal(r.ok, false)
+  assert.match(r.error, /held by another program/)
+  const pkg = path.join(s.dir, '用户 张三', 'pkg')
+  const app = path.join(s.dir, '用户 张三', '.dsh-baton', 'app')
+  fs.mkdirSync(path.dirname(pkg), { recursive: true })
+  fs.renameSync(s.pkg, pkg)
+  const ok = s.run({ root: pkg, app })
+  assert.equal(ok.ok, true, JSON.stringify(ok))
+  assert.ok(fs.existsSync(path.join(app, 'src', 'server.mjs')))
 })

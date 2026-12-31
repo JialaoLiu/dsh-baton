@@ -2516,11 +2516,11 @@ export function apply(ctx) {
   // The peer of the connection: on this computer only, whatever the Host says (a Harness web
   // server bound to the network would otherwise take a save from another machine).
   const LOOPBACK = /^(?:127\.\d+\.\d+\.\d+|::1|::ffff:127\.\d+\.\d+\.\d+)$/
-  function fromHarnessPage(request) {
+  function fromHarnessPage(request, what = 'handover') {
     const headers = request.headers ?? {}
     const peer = request.socket?.remoteAddress
     if (peer != null && !LOOPBACK.test(peer)) return false
-    if (headers['x-dsh-baton'] !== 'handover') return false
+    if (headers['x-dsh-baton'] !== what) return false
     if (!String(headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) return false
     let host
     try { host = new URL(`http://${headers.host}`) } catch { return false }
@@ -2564,10 +2564,11 @@ export function apply(ctx) {
   // the same entries `dsh-baton setup` writes, so adding the plugin is the whole install.
   // It runs again on every Harness start: a plugin update brings the server along, and an
   // entry that is already right is left untouched. The Plugins page reads the outcome from
-  // GET /dsh-baton/status (lib/client.js). DSH_BATON_AUTO_REGISTER=0 turns it off.
+  // GET /dsh-baton/status (lib/client.js), and its "Try again" button is a POST there.
+  // DSH_BATON_AUTO_REGISTER=0 turns it off.
   let registration = { state: 'pending' }
-  if (setting('AUTO_REGISTER') !== '0') {
-    setImmediate(guard('register', async () => {
+  async function register() {
+    try {
       const root = serverRoot()
       if (!root) { registration = { state: 'done', ok: false, error: 'no-server', clients: [] }; return }
       const { autoRegister, bundledNode, harnessRuntime } = await import(pathToFileURL(path.join(root, 'src', 'register.mjs')).href)
@@ -2577,11 +2578,28 @@ export function apply(ctx) {
       const result = autoRegister({ root, harnessDir: harnessDir(), bundled: () => (process.versions.electron && bundledNode ? bundledNode(process.execPath) : null), fallback })
       registration = { state: 'done', ...result }
       const summary = result.clients.map((c) => `${c.label}: ${c.state}${c.error ? ` (${c.error})` : ''}`).join(', ')
-      ctx.logger?.[result.ok ? 'info' : 'error']?.(`dsh-baton-host MCP registration: ${summary || result.error}${result.codexHook && result.codexHook !== 'none' ? `; old Codex Stop hook: ${result.codexHook}` : ''}`)
-    }))
-  } else {
-    registration = { state: 'off' }
+      ctx.logger?.[result.ok ? 'info' : 'error']?.(`dsh-baton-host MCP registration: ${summary || result.error}${result.codexHook && result.codexHook !== 'none' ? `; old Codex Stop hook: ${result.codexHook}` : ''}${result.updateError ? `; still on the version installed before: ${result.updateError}` : ''}`)
+    } catch (error) {
+      // Never left at "pending": the page then says what went wrong.
+      registration = { state: 'done', ok: false, error: String(error?.message ?? error), clients: [] }
+      logError('register', error)
+    }
   }
+  const registrationView = () => {
+    const { state, ok, error, updateError, version, runtime, clients = [] } = registration
+    return { version: VERSION, registration: { state, ok, error, ...(updateError ? { updateError } : {}), version, runtime, clients: clients.map(({ id, label, state, error, file }) => ({ id, label, state, ...(error ? { error } : {}), ...(error === 'bad-json' ? { file } : {}) })) } }
+  }
+  let registering = null
+  const startRegister = () => (registering ??= register().finally(() => { registering = null }))
+  async function serveStatus(request, response) {
+    if (request.method === 'POST') {
+      if (!fromHarnessPage(request, 'register')) return replyJson(response, 403, { error: 'Only the Harness window on this computer can do this.' })
+      if (registration.state !== 'off') await startRegister()
+    }
+    replyJson(response, 200, registrationView())
+  }
+  if (setting('AUTO_REGISTER') !== '0') setImmediate(startRegister)
+  else registration = { state: 'off' }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['settings'], (child) => {
       settings = child.settings
@@ -2623,11 +2641,10 @@ export function apply(ctx) {
       web.effect(() => web.webServer.register({
         kind: 'exact',
         path: '/dsh-baton/status',
-        handler: (request, response) => {
-          const { state, ok, error, version, runtime, clients = [] } = registration
-          response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-          response.end(JSON.stringify({ version: VERSION, registration: { state, ok, error, version, runtime, clients: clients.map(({ id, label, state, error, file }) => ({ id, label, state, ...(error === 'bad-json' ? { error, file } : {}) })) } }))
-        },
+        handler: (request, response) => serveStatus(request, response).catch((error) => {
+          logError('status route', error)
+          try { replyJson(response, 500, { error: String(error?.message ?? error) }) } catch { try { response.destroy() } catch { /* gone */ } }
+        }),
       }), 'dsh-baton-host status route')
       web.effect(() => web.webServer.register({
         kind: 'exact',

@@ -104,3 +104,46 @@ test('a wrapped renderer in Harness 0.2.2 gets a chain renderer that draws nothi
   const own = () => 'own'
   assert.equal(steer({ node: node('steering'), renderSlotChain: own }).props.renderSlotChain, own)
 })
+
+// The Plugins page after a registration, in Chinese: its text and whether it offers another try.
+function page(registration) {
+  let mod
+  let first = true
+  const useState = (v) => { const use = first && v === null; first = false; return [use ? registration : v, () => {}] }
+  const window = { __ModuleLoader__: { load: ({ factory }) => { mod = factory((name) => {
+    if (name === 'react') return { createElement: h, useState, useEffect: () => {}, useRef: () => ({}) }
+    throw new Error(`no ${name}`)
+  }) } } }
+  vm.runInNewContext(source, { window })
+  let words
+  const { ctx, entries } = harness({ seat: true })
+  ctx.locale = { register: (_, d) => { words = d.zh }, bind: () => (key, vars = {}) => words[key].replace(/\{(\w+)\}/g, (_, k) => vars[k]) }
+  mod.apply(ctx)
+  const tree = entries.get('plugins.bundle.config')[0].component({ view: 'details' })
+  const flat = (n) => (n == null || typeof n === 'boolean' ? [] : typeof n !== 'object' ? [String(n)] : Array.isArray(n) ? n.flatMap(flat)
+    : typeof n.type === 'function' && n.props.retry ? flat(n.type(n.props)) : typeof n.type === 'function' ? [] : [...(n.props['data-dsh-baton-retry'] === '' ? ['<button>'] : []), ...flat(n.children)])
+  const text = flat(tree).join('|')
+  return { text, button: text.includes('<button>') }
+}
+
+test('a failed registration says why and offers another try, never a terminal command', () => {
+  const client = (id, label, state, more) => ({ id, label, state, ...more })
+  const claude = client('claude', 'Claude Code', 'registered')
+  const cases = [
+    [{ state: 'done', ok: false, error: 'EPERM: rename', clients: [] }, /没能自动注册 MCP：EPERM: rename。点“再试一次”/],
+    [{ state: 'done', ok: false, error: 'no-clients', clients: [] }, /装好其中一个并打开一次/],
+    [{ state: 'done', ok: false, error: 'no-server', clients: [] }, /重新添加一次/],
+    [{ state: 'done', ok: false, error: null, clients: [claude, client('codex', 'Codex', 'failed', { error: 'EBUSY' })] }, /已为 Claude Code 注册.*Codex 没能注册：EBUSY。点“再试一次”/],
+    [{ state: 'done', ok: false, error: null, clients: [client('claude', 'Claude Code', 'failed', { error: 'bad-json', file: '/h/.claude.json' })] }, /\/h\/\.claude\.json 不是有效的 JSON/],
+    [{ state: 'done', ok: true, updateError: 'EPERM', clients: [claude] }, /现在用的还是之前那一版：EPERM。点/],
+    [{ state: 'unknown' }, /退出 Harness 再打开/],
+  ]
+  for (const [registration, expected] of cases) {
+    const { text, button } = page(registration)
+    assert.match(text, expected)
+    assert.equal(button, true, text)
+    assert.doesNotMatch(text, /npx|终端/)
+  }
+  assert.equal(page({ state: 'done', ok: true, clients: [claude] }).button, false)
+  assert.equal(page(null).button, false)
+})

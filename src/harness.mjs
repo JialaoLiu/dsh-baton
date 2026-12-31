@@ -367,7 +367,7 @@ export function versionWarning(plugin = hostVersion, server = VERSION) {
   if (!plugin || minorOf(plugin) === minorOf(server)) return null
   const fix = older(plugin, server)
     ? `Update the plugin in Harness: Plugins → dsh-baton-host → Uninstall, then Add plugin → dsh-baton-host@${server}.`
-    : `Update the server: \`npx -y dsh-baton-mcp@${plugin} setup\`.`
+    : `Update the server: quit and reopen Harness (the plugin installs its own version), or run \`npx -y dsh-baton-mcp@${plugin} setup\`.`
   return `The Harness plugin dsh-baton-host is ${plugin} but this MCP server is ${server}. ${fix}`
 }
 

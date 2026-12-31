@@ -35,7 +35,6 @@ window.__ModuleLoader__.load({
     const NAMES = { claude: 'Claude', codex: 'ChatGPT', antigravity: 'Antigravity', dot: 'ChatGPT' }
 
     const PACKAGE = 'dsh-baton-host'
-    const SETUP = 'npx -y dsh-baton-mcp setup'
 
     const zh = {
       sentFrom: '由 {name} 从另一个聊天发送',
@@ -45,12 +44,16 @@ window.__ModuleLoader__.load({
       ready: '已为 {clients} 注册 dsh-baton。在里面新开一个对话，就能用 dsh_* 工具。',
       restartAg: '在 Antigravity 里要先重启一次它。',
       partial: '{clients} 没能注册：',
-      badJson: '{file} 不是有效的 JSON，改好后重启 Harness。',
-      noNode: '没找到 Node.js 22.15 或更新版本。装好 Node.js 后，',
-      noClients: '没找到 Claude Code、Codex 或 Antigravity。装好其中一个之后，',
-      failed: '没能自动注册 MCP。',
-      runSetup: '请在终端运行 {cmd}。',
-      unknown: '如果新对话里没有 dsh_* 工具，请在终端运行 {cmd}。',
+      badJson: '{file} 不是有效的 JSON，改好后点“再试一次”。',
+      noNode: '没找到 Node.js 22.15 或更新版本。装好后重启 Harness。',
+      noClients: '没找到 Claude Code、Codex 或 Antigravity。装好其中一个并打开一次，再点“再试一次”。',
+      noServer: '插件没有装完整。请卸载 dsh-baton-host，再重新添加一次。',
+      failed: '没能自动注册 MCP：',
+      again: '{error}。点“再试一次”；还不行就退出 Harness 再打开。',
+      notUpdated: '没能换上新版的服务器文件，现在用的还是之前那一版：',
+      unknown: '还没读到注册结果。如果新对话里没有 dsh_* 工具，退出 Harness 再打开。',
+      retry: '再试一次',
+      retrying: '正在重试…',
       off: '已关闭自动注册（DSH_BATON_AUTO_REGISTER=0）。',
       ok: '知道了',
       status: 'MCP 注册',
@@ -85,12 +88,16 @@ window.__ModuleLoader__.load({
       ready: 'dsh-baton is registered for {clients}. Start a new conversation there to use the dsh_* tools.',
       restartAg: 'Restart Antigravity first.',
       partial: 'Could not register for {clients}: ',
-      badJson: '{file} is not valid JSON: fix it, then restart Harness.',
-      noNode: 'Node.js 22.15 or later was not found. Once it is installed, ',
-      noClients: 'None of Claude Code, Codex or Antigravity was found. Once one is installed, ',
-      failed: 'The MCP server could not be registered automatically. ',
-      runSetup: 'run {cmd} in a terminal.',
-      unknown: 'If new conversations have no dsh_* tools, run {cmd} in a terminal.',
+      badJson: '{file} is not valid JSON: fix it, then press Try again.',
+      noNode: 'Node.js 22.15 or later was not found. Install it, then restart Harness.',
+      noClients: 'None of Claude Code, Codex or Antigravity was found. Install one, open it once, then press Try again.',
+      noServer: 'The plugin is not completely installed. Uninstall dsh-baton-host, then add it again.',
+      failed: 'The MCP server could not be registered automatically: ',
+      again: '{error}. Press Try again; if that does not help, quit Harness and open it again.',
+      notUpdated: 'The new server files could not be put in place, so the version before is still in use: ',
+      unknown: 'No result yet. If new conversations have no dsh_* tools, quit Harness and open it again.',
+      retry: 'Try again',
+      retrying: 'Trying again…',
       off: 'Automatic registration is off (DSH_BATON_AUTO_REGISTER=0).',
       ok: 'OK',
       status: 'MCP registration',
@@ -143,45 +150,75 @@ window.__ModuleLoader__.load({
         poll()
         return () => { stopped = true }
       }, [])
-      return reg
+      const [busy, setBusy] = useState(false)
+      async function retry() {
+        setBusy(true)
+        try {
+          const res = await fetch(statusUrl(), { method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-baton': 'register' }, body: '{}' })
+          const body = await res.json()
+          if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`)
+          setReg(body.registration)
+        } catch (error) {
+          setReg({ state: 'done', ok: false, error: error?.message ?? String(error), clients: reg?.clients ?? [] })
+        } finally {
+          setBusy(false)
+        }
+      }
+      return { reg, busy, retry }
+    }
+    const canRetry = (reg) => reg?.state === 'unknown' || (reg?.state === 'done' && (!reg.ok || !!reg.updateError))
+    function Retry({ reg, busy, retry, t }) {
+      if (!canRetry(reg)) return null
+      return h('button', {
+        type: 'button', disabled: busy, onClick: retry, 'data-dsh-baton-retry': '',
+        style: {
+          alignSelf: 'flex-start', minHeight: 30, padding: '0 12px', border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-md, 8px)',
+          background: 'transparent', color: 'var(--dsw-alias-label-primary)', font: 'inherit', fontSize: 13, cursor: busy ? 'default' : 'pointer',
+        },
+      }, t(busy ? 'retrying' : 'retry'))
     }
 
     // What to tell the user: [title or null, text]. null while the host is still working.
     function describe(reg, t) {
       if (!reg || reg.state === 'pending') return [null, t('pending')]
       if (reg.state === 'off') return [t('readyTitle'), t('off')]
-      if (reg.state === 'unknown') return [t('readyTitle'), t('unknown', { cmd: SETUP })]
+      if (reg.state === 'unknown') return [t('readyTitle'), t('unknown')]
       const clients = reg.clients ?? []
       const done = clients.filter((c) => REGISTERED.includes(c.state)).map((c) => c.label)
       const failed = clients.filter((c) => c.state === 'failed').map((c) => c.label)
       const list = (names) => (names.length > 2 ? `${names.slice(0, -1).join(t('comma'))} ${t('and')} ${names.at(-1)}` : names.join(` ${t('and')} `))
       // A config file that does not parse: setup would fail the same way, so the file is named.
       const broken = clients.filter((c) => c.state === 'failed' && c.error === 'bad-json')
+      const tryAgain = (error) => t('again', { error: String(error).replace(/[.。]$/, '') })
+      const why = clients.find((c) => c.state === 'failed' && c.error)?.error ?? reg.error ?? '?'
+      const known = { 'no-node': 'noNode', 'no-clients': 'noClients', 'no-server': 'noServer' }[reg.error]
       const fix = broken.length
         ? broken.map((c) => t('badJson', { file: c.file })).join(' ')
-        : (reg.error === 'no-node' ? t('noNode') : reg.error === 'no-clients' ? t('noClients') : '') + t('runSetup', { cmd: SETUP })
+        : known ? t(known) : (done.length ? '' : t('failed')) + tryAgain(why)
       // Antigravity starts its MCP servers only when it starts: a new entry needs a restart.
       const fresh = clients.some((c) => c.id === 'antigravity' && c.state === 'registered')
       const ready = t('ready', { clients: list(done) }) + (fresh ? ` ${t('restartAg')}` : '')
-      if (reg.ok) return [t('readyTitle'), ready]
+      if (reg.ok) return [t('readyTitle'), ready + (reg.updateError ? ` ${t('notUpdated')}${tryAgain(reg.updateError)}` : '')]
       if (done.length) return [t('failTitle'), `${ready} ${t('partial', { clients: list(failed) })}${fix}`]
-      return [t('failTitle'), (reg.error === 'no-node' || reg.error === 'no-clients' ? '' : t('failed')) + fix]
+      return [t('failTitle'), fix]
     }
 
     // Shown once, right after "Enable now".
     function wrapActivation(t) {
       return function DshBatonActivation({ onDismiss }) {
-        const reg = useRegistration()
+        const { reg, busy, retry } = useRegistration()
         const [title, text] = describe(reg, t)
+        const again = h(Retry, { reg, busy, retry, t })
         if (ui?.Modal && ui?.Button) {
           return h(ui.Modal, {
             open: true, title: title ?? t('readyTitle'), closeLabel: t('ok'), onClose: onDismiss,
             footer: h(ui.Button, { variant: 'primary', 'data-modal-autofocus': true, onClick: onDismiss }, t('ok')),
-          }, h('p', null, text))
+          }, h('p', { style: { overflowWrap: 'anywhere' } }, text), again)
         }
         return h('div', { role: 'status', style: { margin: '12px 0', padding: 12, borderRadius: 8, border: '1px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-primary)' } },
           title ? h('strong', null, title) : null,
-          h('p', { style: { margin: '6px 0' } }, text),
+          h('p', { style: { margin: '6px 0', overflowWrap: 'anywhere' } }, text),
+          again,
           h('button', { type: 'button', onClick: onDismiss }, t('ok')))
       }
     }
@@ -394,7 +431,7 @@ window.__ModuleLoader__.load({
     // The plugin's detail page: one line per client, then the hand-over defaults.
     function wrapDetails(t) {
       return function DshBatonStatus({ view }) {
-        const reg = useRegistration()
+        const { reg, busy, retry } = useRegistration()
         if (view === 'summary') return null
         const [, text] = describe(reg, t)
         // One row per client: its mark and name, and its state as a dot and a word on the right.
@@ -415,7 +452,8 @@ window.__ModuleLoader__.load({
           h('div', { style: { ...SECTION, maxWidth: 380 } },
             h('span', { style: HEADING }, t('status')),
             clients.length ? h('div', { style: { ...CARD, maxWidth: 380 } }, ...clients.map(clientRow)) : null,
-            h('span', { style: { fontSize: 12 } }, text)),
+            h('span', { style: { fontSize: 12, overflowWrap: 'anywhere' } }, text),
+            h(Retry, { reg, busy, retry, t })),
           h(HandoverSettings, { t }))
       }
     }
