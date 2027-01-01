@@ -27,7 +27,7 @@
 
 Hand coding tasks from Claude Code, Codex or Antigravity to DeepSeek Harness on your machine: the task runs live in the Harness window, the main agent hears back once when it ends, and it gets back the files that changed, the project's own test results and a requirement-by-requirement checklist.
 
-- **Watch it and step in:** the task runs live in the Harness window and you can type into it at any time. Every message is labelled "Sent by Claude / ChatGPT / Antigravity from another chat". When Harness stops to ask a question, the main agent brings it to you.
+- **Watch it and step in:** the task runs live in the Harness window and you can type into it at any time. Every message names the conversation it came from ("Sent by Claude from *your chat*"); click the name to go back to it (Antigravity: opens the app). When Harness stops to ask a question, the main agent brings it to you.
 - **Less of the 5-hour window:** a long Codex job takes 16% of a ChatGPT Plus 5-hour window instead of 86% (GPT-6 Astra, the kanban task). The rest of the numbers are under [Token usage](#token-usage).
 - **Nothing to watch or poll:** the main agent waits without polling and gets the result when the run ends. With several runs going at once, each one comes back within a second of finishing.
 

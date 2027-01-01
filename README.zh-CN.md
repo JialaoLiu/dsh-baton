@@ -27,7 +27,7 @@
 
 把 Claude Code、Codex 或 Antigravity 的编码任务交给本机的 DeepSeek Harness：任务在 Harness 界面里实时跑，跑完主 Agent 收到一次结果，带回改了哪些文件、项目自己的测试结果，以及逐条需求对照表。
 
-- **看得见、能插话**：任务在 Harness 界面里实时跑，你随时能插话；每条消息都标着“由 Claude / ChatGPT / Antigravity 从另一个聊天发送”。Harness 中途提问时，主 Agent 把问题转给你。
+- **看得见、能插话**：任务在 Harness 界面里实时跑，你随时能插话；每条消息都写明来自哪个对话（“由 Claude 从〔对话名〕发来”），点名字就能跳回去（Antigravity 只能打开软件）。Harness 中途提问时，主 Agent 把问题转给你。
 - **省额度**：Codex 长任务占 ChatGPT Plus 5 小时额度，从 86% 降到 16%（GPT-6 Astra，看板案例）。其他数字在 [Token 用量实测](#token-用量实测)。
 - **不用盯**：主 Agent 等着结果、不轮询，做完就交回；几个任务同时跑时，每个做完 1 秒内就拿到。
 

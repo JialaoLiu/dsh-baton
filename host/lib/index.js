@@ -13,6 +13,7 @@ import crypto from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { liveTrace, receipt, trace } from './trace.js'
+import { openOrigin, originSuffix } from './origin.js'
 import { socketEndpoint, batonHome, setting, socketPath as socketPathSetting } from './socket.js'
 
 export const name = 'dsh-baton-host'
@@ -40,7 +41,8 @@ const PERSIST_DELAY_MS = 1000
 // A relayed prompt's request id carries its sender ("dsh-baton.<sender>.<uuid>"), so the
 // client half (lib/client.js) can label the message in the chat without any extra state.
 const SENDER_RE = /^[a-z0-9-]{1,32}$/
-const requestIdFor = (sender) => (sender ? `dsh-baton.${sender}.${crypto.randomUUID()}` : crypto.randomUUID())
+// Behind it, when known, the conversation it came from (see origin.js).
+const requestIdFor = (sender, origin) => (sender ? `dsh-baton.${sender}.${crypto.randomUUID()}${originSuffix(origin)}` : crypto.randomUUID())
 
 
 const IS_WIN = process.platform === 'win32'
@@ -1968,7 +1970,7 @@ export function apply(ctx) {
     }
   }
 
-  async function sendHeld({ message, session_id, cwd, workspace_id, conversation_folder, mode: asked, sender, model, reasoning_effort, team }, hold) {
+  async function sendHeld({ message, session_id, cwd, workspace_id, conversation_folder, mode: asked, sender, origin, model, reasoning_effort, team }, hold) {
     if (!message || !message.trim()) throw new Error('message is required')
     if (asked != null && asked !== 'followup' && asked !== 'steer') throw new Error('mode must be followup or steer')
     if (team != null && typeof team !== 'boolean') throw new Error('team must be true or false')
@@ -2100,7 +2102,7 @@ export function apply(ctx) {
     const run = {
       trace: { shared: queuedBehind || ahead.length > 0 || turns.has(sessionId) },
       id: `hrun-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
-      sessionId, requestId: requestIdFor(sender), ...(sender ? { sender } : {}), mode, state: 'queued', sawPrompt: false,
+      sessionId, requestId: requestIdFor(sender, origin), ...(sender ? { sender } : {}), mode, state: 'queued', sawPrompt: false,
       startedAt: new Date().toISOString(), endedAt: null, preview: message.slice(0, 200),
       events: [], finalText: null, turnEnd: null, error: null,
       ...(chosen.model ? { model: chosen.model } : {}),
@@ -2598,6 +2600,12 @@ export function apply(ctx) {
     }
     replyJson(response, 200, registrationView())
   }
+  // A click on the conversation's name above a message.
+  async function serveOpen(request, response) {
+    if (request.method !== 'POST') return replyJson(response, 405, { error: 'POST only' })
+    if (!fromHarnessPage(request, 'open')) return replyJson(response, 403, { error: 'Only the Harness window on this computer can do this.' })
+    try { replyJson(response, 200, await openOrigin(JSON.parse(await readBody(request)).id)) } catch (error) { replyJson(response, 400, { error: String(error?.message ?? error) }) }
+  }
   if (setting('AUTO_REGISTER') !== '0') setImmediate(startRegister)
   else registration = { state: 'off' }
   if (typeof ctx.inject === 'function') {
@@ -2646,6 +2654,14 @@ export function apply(ctx) {
           try { replyJson(response, 500, { error: String(error?.message ?? error) }) } catch { try { response.destroy() } catch { /* gone */ } }
         }),
       }), 'dsh-baton-host status route')
+      web.effect(() => web.webServer.register({
+        kind: 'exact',
+        path: '/dsh-baton/open',
+        handler: (request, response) => serveOpen(request, response).catch((error) => {
+          logError('open route', error)
+          try { replyJson(response, 500, { error: String(error?.message ?? error) }) } catch { try { response.destroy() } catch { /* gone */ } }
+        }),
+      }), 'dsh-baton-host open route')
       web.effect(() => web.webServer.register({
         kind: 'exact',
         path: '/dsh-baton/handover',

@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import * as core from './core.mjs'
 import { cliCommand, codexConfigPath, readCodexToolTimeout, codexTimeoutNoteFile, codexWaitSeconds, codexConfigReadAt, codexProcessStartedAtAsync } from './register.mjs'
 import { conversationFolder, within, folderId } from './folder.mjs'
+import { origin } from './origin.mjs'
 import { threadOf, delivered } from './codex-hook.mjs'
 import { waitingInBackground } from './waiters.mjs'
 
@@ -382,7 +383,9 @@ const TOOLS = [
       const folderOf = a.session_id ? null : folderKey(args)
       const idleSession = a.session_id || fresh ? null : () => idleSessionFor(meta, folderOf)
       const sender = core.senderOf(core.setting('SENDER') || clientName)
-      const sent = await core.api.send({ ...args, sender }, { signal, idleSession })
+      // Only under the client's own name: a DSH_BATON_SENDER of the user's own says something else.
+      const from = sender === client ? origin(client, { meta }) : undefined
+      const sent = await core.api.send({ ...args, sender, ...(from ? { origin: from } : {}) }, { signal, idleSession })
       const reused = sent.continued_session
       rememberSession(meta, sent.session_id, folderOf)
       // Only when it waits behind a turn (queued_behind; a plugin before 0.6.14 says only

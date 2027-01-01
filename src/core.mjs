@@ -695,6 +695,7 @@ export const api = {
     // is wrong is that Harness is not running, not that a CLI is missing.
     if (!host) { try { dshBin() } catch { throw new Error('DeepSeek Harness is not running, or its dsh-baton-host plugin is switched off: open Harness (Plugins → dsh-baton-host on) and send again.') } }
     signal?.throwIfAborted()
+    if (!host) { const { origin: _, ...rest } = a; a = rest }
     const st = host ? tag('host', await hostCall('send', a, { signal })) : tag('headless', await waitForSessionId(startRun(a)))
     if (st.work_folder && st.session_id) rememberWorkFolder(st.session_id, st.work_folder)
     evidence.prepare(config.batonHome, { run_id: st.run_id, session_id: st.session_id, cwd: await runFolder(a, st, host), checks, checks_review: review })

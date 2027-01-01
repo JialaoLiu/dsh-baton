@@ -564,3 +564,25 @@ test('a first install that fails says why, and works from a folder with non-ASCI
   assert.equal(ok.ok, true, JSON.stringify(ok))
   assert.ok(fs.existsSync(path.join(app, 'src', 'server.mjs')))
 })
+
+test('the version before is kept, and said, even when its package.json cannot be read', (t) => {
+  const s = sandbox(); t.after(s.done)
+  assert.equal(s.run().ok, true)
+  const pkg = path.join(s.pkg, 'package.json'), held = path.join(s.app, 'package.json')
+  fs.writeFileSync(pkg, JSON.stringify({ ...JSON.parse(fs.readFileSync(pkg, 'utf8')), version: '99.0.0' }))
+  const before = appDigest(s.app)
+  const no = () => { throw Object.assign(new Error('EBUSY: held'), { code: 'EBUSY' }) }
+  const [read, mv, cp] = [fs.readFileSync, fs.renameSync, fs.copyFileSync]
+  const mocks = [t.mock.method(fs, 'readFileSync', (f, ...a) => (f === held ? no() : read(f, ...a))),
+    t.mock.method(fs, 'renameSync', (from, to) => ([from, to].includes(held) ? no() : mv(from, to))), t.mock.method(fs, 'copyFileSync', (from, to) => ([from, to].includes(held) ? no() : cp(from, to)))]
+  const r = s.run()
+  for (const m of mocks) m.mock.restore()
+  assert.equal(r.ok, true, JSON.stringify(r))
+  assert.match(r.updateError, /EBUSY/)
+  assert.equal(appDigest(s.app), before)
+  // An emptied folder left by an earlier update goes with the next one; one with files stays.
+  const [empty, full] = ['1', '2'].map((n) => `${s.app}.old-${n}`)
+  fs.mkdirSync(empty); fs.mkdirSync(full); fs.writeFileSync(path.join(full, 'x'), '')
+  assert.equal(s.run().updateError, null)
+  assert.deepEqual([fs.existsSync(empty), fs.existsSync(full)], [false, true])
+})

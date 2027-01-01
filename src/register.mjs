@@ -655,10 +655,15 @@ export function installApp(from, to = appDir()) {
   const patiently = patience()
   const next = `${to}.new-${process.pid}`
   const old = `${to}.old-${process.pid}`
-  const clear = (...dirs) => { for (const dir of dirs) { try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* left behind */ } } }
+  const clear = (...dirs) => { for (const dir of dirs) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) } catch { /* left behind */ } } }
   const undo = []
   let whole = true
   clear(next, old)
+  // What an earlier update could not clear: a program had a file in it open. Only an emptied one;
+  // one with files in it is the version before, kept because it could not be put back.
+  try {
+    for (const n of fs.readdirSync(path.dirname(to))) if (n.startsWith(`${path.basename(to)}.old-`)) { try { fs.rmdirSync(path.join(path.dirname(to), n)) } catch { /* not empty, or in use */ } }
+  } catch { /* the folder is not there yet */ }
   try {
     for (const dir of [to, next, old]) fs.mkdirSync(dir, { recursive: true })
     const parts = APP_PARTS.filter((part) => fs.existsSync(path.join(from, part))).sort((a, b) => (a === 'package.json') - (b === 'package.json'))
@@ -761,7 +766,8 @@ export function autoRegister({ root, home = os.homedir(), env = process.env, nod
       if (older || changed || !fs.existsSync(path.join(app, 'src', 'server.mjs'))) {
         try { installApp(root, app) } catch (e) {
           // The version installed before still runs: register that one, and say what failed.
-          if (!installed || !fs.existsSync(path.join(app, 'src', 'server.mjs'))) throw e
+          // Its package.json may be what is held: then its version cannot be read either.
+          if (!fs.existsSync(path.join(app, 'src', 'server.mjs'))) throw e
           result.updateError = e.message
         }
       }

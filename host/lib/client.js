@@ -38,6 +38,12 @@ window.__ModuleLoader__.load({
 
     const zh = {
       sentFrom: '由 {name} 从另一个聊天发送',
+      sentFromChat: '由 {name} 从',
+      sentFromChatEnd: '发来',
+      otherChat: '另一个聊天',
+      openChat: '在 {name} 里打开这个对话',
+      openApp: '打开 {name}，对话要自己在列表里找',
+      notOpened: '没打开：{error}',
       readyTitle: 'dsh-baton 已就绪',
       failTitle: 'dsh-baton 还差一步',
       pending: '正在为 Claude Code、Codex 和 Antigravity 注册 dsh-baton…',
@@ -82,6 +88,12 @@ window.__ModuleLoader__.load({
     }
     const en = {
       sentFrom: 'Sent by {name} from another chat',
+      sentFromChat: 'Sent by {name} from ',
+      sentFromChatEnd: '',
+      otherChat: 'another chat',
+      openChat: 'Open this conversation in {name}',
+      openApp: 'Open {name}; the conversation is in its list',
+      notOpened: 'Not opened: {error}',
       readyTitle: 'dsh-baton is ready',
       failTitle: 'dsh-baton needs one more step',
       pending: 'Registering dsh-baton for Claude Code, Codex and Antigravity…',
@@ -463,7 +475,42 @@ window.__ModuleLoader__.load({
       const m = typeof rpcId === 'string' ? RPC_RE.exec(rpcId) : null
       return m ? m[1] : null
     }
-    const senderOf = (node) => senderFrom(node?.data?.source)
+    // The conversation it came from, which the host half puts behind the id: [id, name].
+    function originOf(rpcId) {
+      try {
+        const coded = rpcId.split('.')[3]
+        if (!coded) return null
+        const bytes = Uint8Array.from(atob(coded.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))
+        const [id, name] = JSON.parse(new TextDecoder().decode(bytes))
+        return typeof id === 'string' ? { id, name: typeof name === 'string' ? name : null } : null
+      } catch { return null }
+    }
+    const openUrl = () => new URL('dsh-baton/open', document.baseURI).pathname
+    // "Sent by Claude from <the conversation>": its name leads back to it, in its own app.
+    function From({ sender, rpcId, origin, t }) {
+      const [error, setError] = useState(null)
+      const name = nameOf(sender)
+      async function open() {
+        setError(null)
+        try {
+          const res = await fetch(openUrl(), { method: 'POST', headers: { 'content-type': 'application/json', 'x-dsh-baton': 'open' }, body: JSON.stringify({ id: rpcId }) })
+          if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? `HTTP ${res.status}`)
+        } catch (e) { setError(e?.message ?? String(e)) }
+      }
+      const chat = origin.name ?? t('otherChat')
+      // A Claude conversation outside the desktop app has no place to lead to.
+      const leads = sender !== 'claude' || origin.id.startsWith('local_')
+      return h('span', { style: { minWidth: 0, overflowWrap: 'anywhere' } }, t('sentFromChat', { name }),
+        leads ? h('button', {
+          type: 'button', onClick: open, title: t(sender === 'antigravity' ? 'openApp' : 'openChat', { name }), 'data-dsh-baton-open': '',
+          style: { display: 'inline', padding: 0, border: 'none', background: 'none', font: 'inherit', color: 'var(--dsw-alias-state-business-primary, #4d6bfe)', cursor: 'pointer', textAlign: 'inherit' },
+        }, chat) : h('span', null, chat),
+        t('sentFromChatEnd'), error ? ` · ${t('notOpened', { error })}` : null)
+    }
+    function labelFor(rpcId, t) {
+      const sender = RPC_RE.exec(rpcId)?.[1] ?? rpcId, origin = originOf(rpcId)
+      return h(Label, { sender, text: origin ? h(From, { sender, rpcId, origin, t }) : t('sentFrom', { name: nameOf(sender) }) })
+    }
     const nameOf = (sender) => NAMES[sender] ?? sender.charAt(0).toUpperCase() + sender.slice(1)
 
     // Sender marks, drawn in the label's text colour like ChatGPT's own "sent from another chat" line.
@@ -510,10 +557,10 @@ window.__ModuleLoader__.load({
         // Harness 0.2.2 hands each renderer the chain renderer of its own registration; a wrapper
         // has none to pass on, so the shipped renderer gets one that draws nothing.
         const inner = h(Inner, props.renderSlotChain ? props : { ...props, renderSlotChain: () => null })
-        const sender = senderOf(props.node)
-        if (!sender) return inner
+        const source = props.node?.data?.source
+        if (!senderFrom(source)) return inner
         return h('div', { style: { display: 'flex', flexDirection: 'column' } },
-          h(Label, { sender, text: t('sentFrom', { name: nameOf(sender) }) }),
+          labelFor(source.rpcId, t),
           inner)
       }
       return DshBatonUserMessage
@@ -526,7 +573,7 @@ window.__ModuleLoader__.load({
     const seatsBefore = (e) => e?.options?.key === 'user' && !!(e.children?.[BEFORE] ?? e.options?.children?.[BEFORE])
     function beforeLabel(t) {
       return function DshBatonSender({ matched }) {
-        return h(Label, { sender: matched, text: t('sentFrom', { name: nameOf(matched) }) })
+        return labelFor(matched, t)
       }
     }
 
@@ -544,7 +591,7 @@ window.__ModuleLoader__.load({
         }
       })
       // Runs only in a Harness that declares the seat; older ones never declare it.
-      ctx.slots.inject(BEFORE, () => ctx.slots.register({ name: BEFORE, select: ({ source }) => senderFrom(source) }, beforeLabel(t)))
+      ctx.slots.inject(BEFORE, () => ctx.slots.register({ name: BEFORE, select: ({ source }) => (senderFrom(source) ? source.rpcId : null) }, beforeLabel(t)))
       ctx.slots.inject('plugins.bundle.activation', () => ctx.slots.register({ name: 'plugins.bundle.activation', key: PACKAGE, locale: NS }, wrapActivation(t)))
       ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({ name: 'plugins.bundle.config', key: PACKAGE, locale: NS }, wrapDetails(t)))
     }

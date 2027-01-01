@@ -78,12 +78,12 @@ test('Harness 0.2.2: the label sits in the seat above user messages; steering ke
   mod.apply(ctx)
   assert.deepEqual(ours(entries.get(SLOT)).map((e) => e.options.key), ['steering'])
   const [seat] = entries.get(BEFORE)
-  assert.equal(seat.options.select({ source: { rpcId: RPC }, kind: 'user' }), 'claude')
+  assert.equal(seat.options.select({ source: { rpcId: RPC }, kind: 'user' }), RPC)
   assert.equal(seat.options.select({ source: { kind: 'user' }, kind: 'user' }), null)
-  assert.equal(seat.options.select({ source: { rpcId: 'dsh-bridge.codex.x' } }), 'codex')
+  assert.equal(seat.options.select({ source: { rpcId: 'dsh-bridge.codex.x' } }), 'dsh-bridge.codex.x')
   assert.match(JSON.stringify(seat.component({ matched: 'codex' })), /sentFrom:ChatGPT/)
   // Dot, through the command line: shown as ChatGPT, as Codex is, with the same mark.
-  assert.equal(seat.options.select({ source: { rpcId: 'dsh-baton.dot.x' } }), 'dot')
+  assert.equal(seat.options.select({ source: { rpcId: 'dsh-baton.dot.x' } }), 'dsh-baton.dot.x')
   const dot = JSON.stringify(seat.component({ matched: 'dot' }))
   assert.match(dot, /sentFrom:ChatGPT"/)
   // The label's first child is its Icon: drawn, Dot's is Codex's ChatGPT mark.

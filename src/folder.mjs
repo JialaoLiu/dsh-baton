@@ -72,6 +72,19 @@ function antigravityDataDir(meta) {
 // it is read from a copy, never in place, and on every send: a conversation can move to
 // another project.
 export function antigravityConversationCwd(meta, dataDir = antigravityDataDir(meta)) {
+  return fromSummaries(meta, dataDir, 'workspace_uris, project_id', (r) => {
+    let uris = []
+    try { uris = JSON.parse(r.workspace_uris || '[]') } catch { /* not JSON */ }
+    const uri = Array.isArray(uris) ? uris.find((u) => typeof u === 'string' && u.startsWith('file:')) : undefined
+    if (uri) return fileURLToPath(uri)
+    return r.project_id === 'outside-of-project' ? null : undefined
+  })
+}
+// The name its list shows.
+export const antigravityConversationTitle = (meta, dataDir = antigravityDataDir(meta)) => fromSummaries(meta, dataDir, 'title', (r) => r.title || undefined)
+
+// The first answer `take` finds in the conversation's row, else in its root conversation's.
+function fromSummaries(meta, dataDir, columns, take) {
   const ids = [meta?.[`${AG}conversation_id`], meta?.[`${AG}root_conversation_id`]].filter((id) => /^[\w-]+$/.test(id ?? ''))
   if (!ids.length) return undefined
   const db = path.join(dataDir, 'conversation_summaries.db')
@@ -85,15 +98,11 @@ export function antigravityConversationCwd(meta, dataDir = antigravityDataDir(me
     for (const ext of ['', '-wal']) if (fs.existsSync(db + ext)) fs.copyFileSync(db + ext, path.join(tmp, 'c.db' + ext))
     const conn = new sqlite.DatabaseSync(path.join(tmp, 'c.db'))
     try {
-      const row = (id) => conn.prepare('SELECT workspace_uris, project_id FROM conversation_summaries WHERE conversation_id = ?').get(id)
+      const row = (id) => conn.prepare('SELECT ' + columns + ' FROM conversation_summaries WHERE conversation_id = ?').get(id)
       for (const id of ids) {
         const r = row(id)
-        if (!r) continue
-        let uris = []
-        try { uris = JSON.parse(r.workspace_uris || '[]') } catch { /* not JSON */ }
-        const uri = Array.isArray(uris) ? uris.find((u) => typeof u === 'string' && u.startsWith('file:')) : undefined
-        if (uri) return fileURLToPath(uri)
-        if (r.project_id === 'outside-of-project') return null
+        const found = r ? take(r) : undefined
+        if (found !== undefined) return found
       }
       return undefined
     } finally { conn.close() }

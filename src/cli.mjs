@@ -11,6 +11,7 @@ import { cliCommand } from './register.mjs'
 import { runHook, parseHookInput } from './codex-hook.mjs'
 import { markWaiting } from './waiters.mjs'
 import { batonHome } from '../host/lib/socket.js'
+import { origin } from './origin.mjs'
 
 // Wait for a run by reading its record file (<baton home>/host-runs/<run_id>.json, written by
 // the plugin within a second of each change) when this process may not talk to Harness.
@@ -105,7 +106,8 @@ async function readStdin() {
 // ("Sent by Dot from another chat"), as an MCP client's name does; else DSH_BATON_SENDER.
 function sendArgs(message, flags) {
   const sender = core.senderOf(flags.from ?? core.setting('SENDER'))
-  return { message, sender, session_id: flags.session, cwd: flags.cwd, workspace_id: flags.workspace, ...(flags.mode ? { mode: flags.mode } : {}) }
+  const from = origin(sender)
+  return { message, sender, ...(from ? { origin: from } : {}), session_id: flags.session, cwd: flags.cwd, workspace_id: flags.workspace, ...(flags.mode ? { mode: flags.mode } : {}) }
 }
 
 // Detect the terminal without changing the sender label of an unlabelled message.
